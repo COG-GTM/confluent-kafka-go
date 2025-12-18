@@ -157,9 +157,9 @@ import "C"
 
 // AdminClient is derived from an existing Producer or Consumer
 type AdminClient struct {
-	handle    *handle
-	isDerived bool   // Derived from existing client handle
-	isClosed  uint32 // to check if Admin Client is closed or not.
+	handle        *handle
+	isDerived     bool      // Derived from existing client handle
+	isClosed      uint32    // to check if Admin Client is closed or not.
 	adminTermChan chan bool // For log channel termination
 }
 
@@ -451,6 +451,14 @@ type ListConsumerGroupOffsetsResult struct {
 // AlterConsumerGroupOffsetsResult represents the result of a
 // AlterConsumerGroupOffsets operation.
 type AlterConsumerGroupOffsetsResult struct {
+	// A slice of ConsumerGroupTopicPartitions, each element represents a group's
+	// TopicPartitions and Offsets.
+	ConsumerGroupsTopicPartitions []ConsumerGroupTopicPartitions
+}
+
+// DeleteConsumerGroupOffsetsResult represents the result of a
+// DeleteConsumerGroupOffsets operation.
+type DeleteConsumerGroupOffsetsResult struct {
 	// A slice of ConsumerGroupTopicPartitions, each element represents a group's
 	// TopicPartitions and Offsets.
 	ConsumerGroupsTopicPartitions []ConsumerGroupTopicPartitions
@@ -3315,6 +3323,102 @@ func (a *AdminClient) AlterConsumerGroupOffsets(
 	acgor.ConsumerGroupsTopicPartitions = a.cToConsumerGroupTopicPartitions(cGroups, cGroupCount)
 
 	return acgor, nil
+}
+
+// DeleteConsumerGroupOffsets deletes the offsets for topic partition(s) for
+// consumer group(s).
+//
+// Parameters:
+//   - `ctx` - context with the maximum amount of time to block, or nil for
+//     indefinite.
+//   - `groupsPartitions` - a slice of ConsumerGroupTopicPartitions, each element of
+//     which has the id of a consumer group, and a slice of the TopicPartitions
+//     we need to delete the offsets for. Currently, the size of
+//     `groupsPartitions` has to be exactly one.
+//   - `options` - DeleteConsumerGroupOffsetsAdminOption options.
+//
+// Returns a DeleteConsumerGroupOffsetsResult, containing a slice of
+// ConsumerGroupTopicPartitions corresponding to the input slice, plus an error
+// that is not `nil` for client level errors. Individual TopicPartitions inside
+// each of the ConsumerGroupTopicPartitions should also be checked for errors.
+// This will succeed at the partition level only if the group is not actively
+// subscribed to the corresponding topic(s).
+func (a *AdminClient) DeleteConsumerGroupOffsets(
+	ctx context.Context, groupsPartitions []ConsumerGroupTopicPartitions,
+	options ...DeleteConsumerGroupOffsetsAdminOption) (dcgor DeleteConsumerGroupOffsetsResult, err error) {
+	err = a.verifyClient()
+	if err != nil {
+		return dcgor, err
+	}
+
+	dcgor.ConsumerGroupsTopicPartitions = nil
+
+	// For now, we only support one group at a time given as a single element of groupsPartitions.
+	// Code has been written so that only this if-guard needs to be removed when we add support for
+	// multiple ConsumerGroupTopicPartitions.
+	if len(groupsPartitions) != 1 {
+		return dcgor, fmt.Errorf(
+			"expected length of groupsPartitions is 1, got %d",
+			len(groupsPartitions))
+	}
+
+	cGroupsPartitions := make(
+		[]*C.rd_kafka_DeleteConsumerGroupOffsets_t, len(groupsPartitions))
+
+	// Convert Go ConsumerGroupTopicPartitions to C DeleteConsumerGroupOffsets.
+	for idx, groupPartitions := range groupsPartitions {
+		// We need to destroy this list because rd_kafka_DeleteConsumerGroupOffsets_new
+		// creates a copy of it.
+		cPartitions := newCPartsFromTopicPartitions(groupPartitions.Partitions)
+
+		cGroupID := C.CString(groupPartitions.Group)
+		defer C.free(unsafe.Pointer(cGroupID))
+
+		cGroupsPartitions[idx] =
+			C.rd_kafka_DeleteConsumerGroupOffsets_new(cGroupID, cPartitions)
+		defer C.rd_kafka_DeleteConsumerGroupOffsets_destroy(cGroupsPartitions[idx])
+	}
+
+	// Convert Go AdminOptions (if any) to C AdminOptions.
+	genericOptions := make([]AdminOption, len(options))
+	for i := range options {
+		genericOptions[i] = options[i]
+	}
+	cOptions, err := adminOptionsSetup(
+		a.handle, C.RD_KAFKA_ADMIN_OP_DELETECONSUMERGROUPOFFSETS, genericOptions)
+	if err != nil {
+		return dcgor, err
+	}
+	defer C.rd_kafka_AdminOptions_destroy(cOptions)
+
+	// Create temporary queue for async operation.
+	cQueue := C.rd_kafka_queue_new(a.handle.rk)
+	defer C.rd_kafka_queue_destroy(cQueue)
+
+	// Call rd_kafka_DeleteConsumerGroupOffsets (asynchronous).
+	C.rd_kafka_DeleteConsumerGroupOffsets(
+		a.handle.rk,
+		(**C.rd_kafka_DeleteConsumerGroupOffsets_t)(&cGroupsPartitions[0]),
+		C.size_t(len(cGroupsPartitions)),
+		cOptions,
+		cQueue)
+
+	// Wait for result, error or context timeout.
+	rkev, err := a.waitResult(
+		ctx, cQueue, C.RD_KAFKA_EVENT_DELETECONSUMERGROUPOFFSETS_RESULT)
+	if err != nil {
+		return dcgor, err
+	}
+	defer C.rd_kafka_event_destroy(rkev)
+
+	cRes := C.rd_kafka_event_DeleteConsumerGroupOffsets_result(rkev)
+
+	// Convert result from C to Go.
+	var cGroupCount C.size_t
+	cGroups := C.rd_kafka_DeleteConsumerGroupOffsets_result_groups(cRes, &cGroupCount)
+	dcgor.ConsumerGroupsTopicPartitions = a.cToConsumerGroupTopicPartitions(cGroups, cGroupCount)
+
+	return dcgor, nil
 }
 
 // DescribeUserScramCredentials describe SASL/SCRAM credentials for the
