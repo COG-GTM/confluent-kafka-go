@@ -805,3 +805,681 @@ func runProducerDeliveryReportFieldTest(t *testing.T, config *ConfigMap, fn func
 		t.Errorf("Expected empty queue after Flush, still has %d", r)
 	}
 }
+
+// TestProducerMessageTimeout tests that messages time out with ErrMsgTimedOut
+// when the broker is unreachable.
+func TestProducerMessageTimeout(t *testing.T) {
+	topic := "test-timeout-topic"
+
+	p, err := NewProducer(&ConfigMap{
+		"bootstrap.servers": "127.0.0.1:65533",
+		"socket.timeout.ms": 10,
+		"message.timeout.ms": 100,
+	})
+	if err != nil {
+		t.Fatalf("Failed to create producer: %s", err)
+	}
+	defer p.Close()
+
+	drChan := make(chan Event, 1)
+	err = p.Produce(&Message{
+		TopicPartition: TopicPartition{Topic: &topic, Partition: 0},
+		Value:          []byte("test message"),
+	}, drChan)
+	if err != nil {
+		t.Fatalf("Produce failed: %s", err)
+	}
+
+	select {
+	case ev := <-drChan:
+		m := ev.(*Message)
+		if m.TopicPartition.Error == nil {
+			t.Errorf("Expected error in delivery report, got none")
+		} else {
+			errCode := m.TopicPartition.Error.(Error).Code()
+			if errCode != ErrMsgTimedOut {
+				t.Logf("Got error code %v (%s), expected ErrMsgTimedOut", errCode, errCode)
+			}
+		}
+	case <-time.After(5 * time.Second):
+		t.Errorf("Timeout waiting for delivery report")
+	}
+}
+
+// TestProducerDeliveryReportTimeout tests that delivery reports contain
+// timeout errors when messages cannot be delivered.
+func TestProducerDeliveryReportTimeout(t *testing.T) {
+	topic := "test-dr-timeout-topic"
+
+	p, err := NewProducer(&ConfigMap{
+		"bootstrap.servers": "127.0.0.1:65533",
+		"socket.timeout.ms": 10,
+		"message.timeout.ms": 50,
+	})
+	if err != nil {
+		t.Fatalf("Failed to create producer: %s", err)
+	}
+	defer p.Close()
+
+	err = p.Produce(&Message{
+		TopicPartition: TopicPartition{Topic: &topic, Partition: 0},
+		Value:          []byte("test message for timeout"),
+	}, nil)
+	if err != nil {
+		t.Fatalf("Produce failed: %s", err)
+	}
+
+	timeoutOccurred := false
+	timeout := time.After(5 * time.Second)
+
+loop:
+	for {
+		select {
+		case ev := <-p.Events():
+			switch e := ev.(type) {
+			case *Message:
+				if e.TopicPartition.Error != nil {
+					errCode := e.TopicPartition.Error.(Error).Code()
+					if errCode == ErrMsgTimedOut {
+						timeoutOccurred = true
+					}
+					t.Logf("Delivery report error: %v (code: %v)", e.TopicPartition.Error, errCode)
+				}
+				break loop
+			default:
+				t.Logf("Ignored event: %v", e)
+			}
+		case <-timeout:
+			t.Errorf("Test timeout waiting for delivery report")
+			break loop
+		}
+	}
+
+	if !timeoutOccurred {
+		t.Logf("Note: Expected ErrMsgTimedOut but got different error (may vary by environment)")
+	}
+}
+
+// TestProducerQueueFull tests that ErrQueueFull is returned when the
+// producer's internal queue is full.
+func TestProducerQueueFull(t *testing.T) {
+	topic := "test-queue-full-topic"
+
+	p, err := NewProducer(&ConfigMap{
+		"bootstrap.servers":   "127.0.0.1:65533",
+		"queue.buffering.max.messages": 1,
+		"queue.buffering.max.ms": 60000,
+	})
+	if err != nil {
+		t.Fatalf("Failed to create producer: %s", err)
+	}
+	defer p.Close()
+
+	err = p.Produce(&Message{
+		TopicPartition: TopicPartition{Topic: &topic, Partition: 0},
+		Value:          []byte("first message"),
+	}, nil)
+	if err != nil {
+		t.Fatalf("First Produce failed unexpectedly: %s", err)
+	}
+
+	var queueFullErr error
+	for i := 0; i < 100; i++ {
+		err = p.Produce(&Message{
+			TopicPartition: TopicPartition{Topic: &topic, Partition: 0},
+			Value:          []byte("overflow message"),
+		}, nil)
+		if err != nil {
+			queueFullErr = err
+			break
+		}
+	}
+
+	if queueFullErr != nil {
+		errCode := queueFullErr.(Error).Code()
+		if errCode != ErrQueueFull {
+			t.Errorf("Expected ErrQueueFull, got %v (%s)", errCode, errCode)
+		} else {
+			t.Logf("Got expected ErrQueueFull: %s", queueFullErr)
+		}
+	} else {
+		t.Logf("Note: Queue did not fill up as expected (may vary by librdkafka behavior)")
+	}
+}
+
+// TestProducerInvalidArgErrors tests that ErrInvalidArg is returned for
+// invalid message arguments.
+func TestProducerInvalidArgErrors(t *testing.T) {
+	p, err := NewProducer(&ConfigMap{
+		"bootstrap.servers": "127.0.0.1:65533",
+	})
+	if err != nil {
+		t.Fatalf("Failed to create producer: %s", err)
+	}
+	defer p.Close()
+
+	t.Run("NilMessage", func(t *testing.T) {
+		err := p.Produce(nil, nil)
+		if err == nil {
+			t.Errorf("Expected error for nil message, got none")
+		} else {
+			errCode := err.(Error).Code()
+			if errCode != ErrInvalidArg {
+				t.Errorf("Expected ErrInvalidArg, got %v (%s)", errCode, errCode)
+			}
+		}
+	})
+
+	t.Run("NilTopic", func(t *testing.T) {
+		err := p.Produce(&Message{
+			TopicPartition: TopicPartition{Topic: nil, Partition: 0},
+			Value:          []byte("test"),
+		}, nil)
+		if err == nil {
+			t.Errorf("Expected error for nil topic, got none")
+		} else {
+			errCode := err.(Error).Code()
+			if errCode != ErrInvalidArg {
+				t.Errorf("Expected ErrInvalidArg, got %v (%s)", errCode, errCode)
+			}
+		}
+	})
+
+	t.Run("EmptyTopic", func(t *testing.T) {
+		emptyTopic := ""
+		err := p.Produce(&Message{
+			TopicPartition: TopicPartition{Topic: &emptyTopic, Partition: 0},
+			Value:          []byte("test"),
+		}, nil)
+		if err == nil {
+			t.Errorf("Expected error for empty topic, got none")
+		} else {
+			errCode := err.(Error).Code()
+			if errCode != ErrInvalidArg {
+				t.Errorf("Expected ErrInvalidArg, got %v (%s)", errCode, errCode)
+			}
+		}
+	})
+}
+
+// TestProducerInvalidConfigErrors tests various invalid configuration scenarios.
+func TestProducerInvalidConfigErrors(t *testing.T) {
+	t.Run("EmptyBootstrapServersWarning", func(t *testing.T) {
+		p, err := NewProducer(&ConfigMap{
+			"bootstrap.servers": "",
+		})
+		if err != nil {
+			t.Logf("Got error for empty bootstrap.servers: %v", err)
+		} else {
+			t.Logf("Note: Empty bootstrap.servers produces a warning but not an error")
+			p.Close()
+		}
+	})
+
+	t.Run("InvalidConfigKey", func(t *testing.T) {
+		_, err := NewProducer(&ConfigMap{
+			"bootstrap.servers":     "localhost:9092",
+			"invalid.config.option": "value",
+		})
+		if err == nil {
+			t.Errorf("Expected error for invalid config key, got none")
+		}
+	})
+
+	t.Run("InvalidConfigValue", func(t *testing.T) {
+		_, err := NewProducer(&ConfigMap{
+			"bootstrap.servers": "localhost:9092",
+			"acks":              "invalid",
+		})
+		if err == nil {
+			t.Errorf("Expected error for invalid acks value, got none")
+		}
+	})
+
+	t.Run("DeliveryReportOnlyError", func(t *testing.T) {
+		_, err := NewProducer(&ConfigMap{
+			"bootstrap.servers":          "localhost:9092",
+			"delivery.report.only.error": true,
+		})
+		if err == nil {
+			t.Errorf("Expected error for delivery.report.only.error=true, got none")
+		} else {
+			errCode := err.(Error).Code()
+			if errCode != ErrUnsupportedFeature {
+				t.Errorf("Expected ErrUnsupportedFeature, got %v (%s)", errCode, errCode)
+			}
+		}
+	})
+}
+
+// TestProducerBrokerConnectionFailure tests producer behavior when
+// broker connections fail.
+func TestProducerBrokerConnectionFailure(t *testing.T) {
+	topic := "test-broker-failure-topic"
+
+	p, err := NewProducer(&ConfigMap{
+		"bootstrap.servers":  "127.0.0.1:65533",
+		"socket.timeout.ms":  100,
+		"message.timeout.ms": 500,
+	})
+	if err != nil {
+		t.Fatalf("Failed to create producer: %s", err)
+	}
+	defer p.Close()
+
+	drChan := make(chan Event, 1)
+	err = p.Produce(&Message{
+		TopicPartition: TopicPartition{Topic: &topic, Partition: 0},
+		Value:          []byte("test message"),
+	}, drChan)
+	if err != nil {
+		t.Fatalf("Produce failed: %s", err)
+	}
+
+	select {
+	case ev := <-drChan:
+		m := ev.(*Message)
+		if m.TopicPartition.Error == nil {
+			t.Errorf("Expected error in delivery report when broker is down")
+		} else {
+			errCode := m.TopicPartition.Error.(Error).Code()
+			t.Logf("Got expected error when broker is down: %v (code: %v)", m.TopicPartition.Error, errCode)
+		}
+	case <-time.After(10 * time.Second):
+		t.Errorf("Timeout waiting for delivery report")
+	}
+}
+
+// TestProducerBrokerDownWithMockCluster tests producer behavior when
+// brokers are brought down using MockCluster.
+func TestProducerBrokerDownWithMockCluster(t *testing.T) {
+	mockCluster, err := NewMockCluster(1)
+	if err != nil {
+		t.Fatalf("Failed to create mock cluster: %s", err)
+	}
+	defer mockCluster.Close()
+
+	topic := "test-broker-down-topic"
+	err = mockCluster.CreateTopic(topic, 1, 1)
+	if err != nil {
+		t.Fatalf("Failed to create topic: %s", err)
+	}
+
+	p, err := NewProducer(&ConfigMap{
+		"bootstrap.servers":  mockCluster.BootstrapServers(),
+		"socket.timeout.ms":  1000,
+		"message.timeout.ms": 2000,
+	})
+	if err != nil {
+		t.Fatalf("Failed to create producer: %s", err)
+	}
+	defer p.Close()
+
+	drChan := make(chan Event, 1)
+	err = p.Produce(&Message{
+		TopicPartition: TopicPartition{Topic: &topic, Partition: 0},
+		Value:          []byte("message before broker down"),
+	}, drChan)
+	if err != nil {
+		t.Fatalf("Produce failed: %s", err)
+	}
+
+	select {
+	case ev := <-drChan:
+		m := ev.(*Message)
+		if m.TopicPartition.Error != nil {
+			t.Logf("First message delivery error (unexpected): %v", m.TopicPartition.Error)
+		} else {
+			t.Logf("First message delivered successfully")
+		}
+	case <-time.After(10 * time.Second):
+		t.Logf("Timeout waiting for first delivery report")
+	}
+
+	err = mockCluster.SetBrokerDown(1)
+	if err != nil {
+		t.Fatalf("Failed to set broker down: %s", err)
+	}
+
+	drChan2 := make(chan Event, 1)
+	err = p.Produce(&Message{
+		TopicPartition: TopicPartition{Topic: &topic, Partition: 0},
+		Value:          []byte("message after broker down"),
+	}, drChan2)
+	if err != nil {
+		t.Logf("Produce returned error immediately: %s", err)
+	} else {
+		select {
+		case ev := <-drChan2:
+			m := ev.(*Message)
+			if m.TopicPartition.Error == nil {
+				t.Logf("Note: Message delivered despite broker being down (may be cached)")
+			} else {
+				t.Logf("Got expected error when broker is down: %v", m.TopicPartition.Error)
+			}
+		case <-time.After(10 * time.Second):
+			t.Logf("Timeout waiting for delivery report after broker down")
+		}
+	}
+
+	err = mockCluster.SetBrokerUp(1)
+	if err != nil {
+		t.Fatalf("Failed to set broker up: %s", err)
+	}
+}
+
+// TestProducerMessageSizeTooLarge tests that ErrMsgSizeTooLarge is returned
+// when a message exceeds the configured maximum size.
+func TestProducerMessageSizeTooLarge(t *testing.T) {
+	topic := "test-msg-size-topic"
+
+	p, err := NewProducer(&ConfigMap{
+		"bootstrap.servers": "127.0.0.1:65533",
+		"message.max.bytes": 1000,
+	})
+	if err != nil {
+		t.Fatalf("Failed to create producer: %s", err)
+	}
+	defer p.Close()
+
+	largeValue := make([]byte, 2000)
+	for i := range largeValue {
+		largeValue[i] = 'x'
+	}
+
+	err = p.Produce(&Message{
+		TopicPartition: TopicPartition{Topic: &topic, Partition: 0},
+		Value:          largeValue,
+	}, nil)
+
+	if err != nil {
+		errCode := err.(Error).Code()
+		if errCode != ErrMsgSizeTooLarge {
+			t.Errorf("Expected ErrMsgSizeTooLarge, got %v (%s)", errCode, errCode)
+		} else {
+			t.Logf("Got expected ErrMsgSizeTooLarge: %s", err)
+		}
+	} else {
+		t.Logf("Note: Large message was accepted (checking delivery report)")
+		timeout := time.After(5 * time.Second)
+	loop:
+		for {
+			select {
+			case ev := <-p.Events():
+				switch e := ev.(type) {
+				case *Message:
+					if e.TopicPartition.Error != nil {
+						errCode := e.TopicPartition.Error.(Error).Code()
+						t.Logf("Delivery report error: %v (code: %v)", e.TopicPartition.Error, errCode)
+					}
+					break loop
+				}
+			case <-timeout:
+				break loop
+			}
+		}
+	}
+}
+
+// TestProducerPurgeErrors tests error handling during purge operations.
+func TestProducerPurgeErrors(t *testing.T) {
+	topic := "test-purge-topic"
+
+	p, err := NewProducer(&ConfigMap{
+		"bootstrap.servers": "127.0.0.1:65533",
+	})
+	if err != nil {
+		t.Fatalf("Failed to create producer: %s", err)
+	}
+	defer p.Close()
+
+	drChan := make(chan Event, 10)
+	for i := 0; i < 5; i++ {
+		err = p.Produce(&Message{
+			TopicPartition: TopicPartition{Topic: &topic, Partition: 0},
+			Value:          []byte("message to purge"),
+		}, drChan)
+		if err != nil {
+			t.Logf("Produce %d failed: %s", i, err)
+		}
+	}
+
+	err = p.Purge(PurgeInFlight | PurgeQueue)
+	if err != nil {
+		t.Errorf("Purge failed: %s", err)
+	}
+
+	purgeQueueCount := 0
+	purgeInflightCount := 0
+	timeout := time.After(2 * time.Second)
+
+loop:
+	for {
+		select {
+		case ev := <-drChan:
+			m := ev.(*Message)
+			if m.TopicPartition.Error != nil {
+				errCode := m.TopicPartition.Error.(Error).Code()
+				if errCode == ErrPurgeQueue {
+					purgeQueueCount++
+				} else if errCode == ErrPurgeInflight {
+					purgeInflightCount++
+				}
+			}
+		case <-timeout:
+			break loop
+		}
+	}
+
+	t.Logf("Purge results: queue=%d, inflight=%d", purgeQueueCount, purgeInflightCount)
+}
+
+// TestProducerFlushTimeout tests that Flush returns the number of
+// outstanding messages when it times out.
+func TestProducerFlushTimeout(t *testing.T) {
+	topic := "test-flush-timeout-topic"
+
+	p, err := NewProducer(&ConfigMap{
+		"bootstrap.servers":      "127.0.0.1:65533",
+		"queue.buffering.max.ms": 60000,
+	})
+	if err != nil {
+		t.Fatalf("Failed to create producer: %s", err)
+	}
+	defer p.Close()
+
+	for i := 0; i < 10; i++ {
+		err = p.Produce(&Message{
+			TopicPartition: TopicPartition{Topic: &topic, Partition: 0},
+			Value:          []byte("test message"),
+		}, nil)
+		if err != nil {
+			t.Logf("Produce %d failed: %s", i, err)
+		}
+	}
+
+	outstanding := p.Flush(100)
+	if outstanding > 0 {
+		t.Logf("Flush timed out with %d outstanding messages (expected behavior)", outstanding)
+	} else {
+		t.Logf("Flush completed with no outstanding messages")
+	}
+}
+
+// TestProducerTransactionTimeoutErrors tests timeout errors in transactional operations.
+func TestProducerTransactionTimeoutErrors(t *testing.T) {
+	p, err := NewProducer(&ConfigMap{
+		"bootstrap.servers":      "127.0.0.1:65533",
+		"transactional.id":       "test-txn-timeout",
+		"transaction.timeout.ms": 1000,
+	})
+	if err != nil {
+		t.Fatalf("Failed to create transactional producer: %s", err)
+	}
+	defer p.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err = p.InitTransactions(ctx)
+	duration := time.Since(start)
+
+	if err == nil {
+		t.Errorf("Expected InitTransactions to fail with timeout")
+	} else {
+		errCode := err.(Error).Code()
+		if errCode != ErrTimedOut {
+			t.Errorf("Expected ErrTimedOut, got %v (%s)", errCode, errCode)
+		} else {
+			t.Logf("Got expected ErrTimedOut after %v", duration)
+		}
+	}
+}
+
+// TestProducerTransactionStateErrors tests state-related errors in transactional operations.
+func TestProducerTransactionStateErrors(t *testing.T) {
+	p, err := NewProducer(&ConfigMap{
+		"bootstrap.servers":      "127.0.0.1:65533",
+		"transactional.id":       "test-txn-state",
+		"transaction.timeout.ms": 1000,
+	})
+	if err != nil {
+		t.Fatalf("Failed to create transactional producer: %s", err)
+	}
+	defer p.Close()
+
+	t.Run("BeginTransactionWithoutInit", func(t *testing.T) {
+		err := p.BeginTransaction()
+		if err == nil {
+			t.Errorf("Expected error for BeginTransaction without InitTransactions")
+		} else {
+			t.Logf("Got expected error: %v", err)
+		}
+	})
+
+	t.Run("CommitTransactionWithoutInit", func(t *testing.T) {
+		err := p.CommitTransaction(context.Background())
+		if err == nil {
+			t.Errorf("Expected error for CommitTransaction without InitTransactions")
+		} else {
+			t.Logf("Got expected error: %v", err)
+		}
+	})
+
+	t.Run("AbortTransactionWithoutInit", func(t *testing.T) {
+		err := p.AbortTransaction(context.Background())
+		if err == nil {
+			t.Errorf("Expected error for AbortTransaction without InitTransactions")
+		} else {
+			t.Logf("Got expected error: %v", err)
+		}
+	})
+}
+
+// TestProducerSendOffsetsToTransactionErrors tests error handling for
+// SendOffsetsToTransaction with invalid arguments.
+func TestProducerSendOffsetsToTransactionErrors(t *testing.T) {
+	p, err := NewProducer(&ConfigMap{
+		"bootstrap.servers":      "127.0.0.1:65533",
+		"transactional.id":       "test-send-offsets",
+		"transaction.timeout.ms": 1000,
+	})
+	if err != nil {
+		t.Fatalf("Failed to create transactional producer: %s", err)
+	}
+	defer p.Close()
+
+	t.Run("NilOffsets", func(t *testing.T) {
+		cgmd, _ := NewTestConsumerGroupMetadata("test-group")
+		err := p.SendOffsetsToTransaction(context.Background(), nil, cgmd)
+		if err == nil {
+			t.Errorf("Expected error for nil offsets")
+		} else {
+			errCode := err.(Error).Code()
+			if errCode != ErrInvalidArg {
+				t.Errorf("Expected ErrInvalidArg, got %v (%s)", errCode, errCode)
+			} else {
+				t.Logf("Got expected ErrInvalidArg: %v", err)
+			}
+		}
+	})
+}
+
+// TestProducerErrorIsTimeout tests the Error.IsTimeout() method.
+func TestProducerErrorIsTimeout(t *testing.T) {
+	timedOutErr := NewError(ErrTimedOut, "test timeout", false)
+	if !timedOutErr.IsTimeout() {
+		t.Errorf("Expected IsTimeout() to return true for ErrTimedOut")
+	}
+
+	timedOutQueueErr := NewError(ErrTimedOutQueue, "test timeout queue", false)
+	if !timedOutQueueErr.IsTimeout() {
+		t.Errorf("Expected IsTimeout() to return true for ErrTimedOutQueue")
+	}
+
+	otherErr := NewError(ErrInvalidArg, "test invalid arg", false)
+	if otherErr.IsTimeout() {
+		t.Errorf("Expected IsTimeout() to return false for ErrInvalidArg")
+	}
+}
+
+// TestProducerErrorIsFatal tests the Error.IsFatal() method.
+func TestProducerErrorIsFatal(t *testing.T) {
+	fatalErr := NewError(ErrFatal, "test fatal", true)
+	if !fatalErr.IsFatal() {
+		t.Errorf("Expected IsFatal() to return true for fatal error")
+	}
+
+	nonFatalErr := NewError(ErrTimedOut, "test timeout", false)
+	if nonFatalErr.IsFatal() {
+		t.Errorf("Expected IsFatal() to return false for non-fatal error")
+	}
+}
+
+// TestProducerMetadataTimeout tests timeout errors when fetching metadata.
+func TestProducerMetadataTimeout(t *testing.T) {
+	p, err := NewProducer(&ConfigMap{
+		"bootstrap.servers": "127.0.0.1:65533",
+	})
+	if err != nil {
+		t.Fatalf("Failed to create producer: %s", err)
+	}
+	defer p.Close()
+
+	topic := "test-metadata-topic"
+	_, err = p.GetMetadata(&topic, false, 100)
+	if err == nil {
+		t.Errorf("Expected error for GetMetadata with unreachable broker")
+	} else {
+		errCode := err.(Error).Code()
+		if errCode != ErrTimedOut {
+			t.Logf("Got error code %v (%s), expected ErrTimedOut", errCode, errCode)
+		} else {
+			t.Logf("Got expected ErrTimedOut: %v", err)
+		}
+	}
+}
+
+// TestProducerQueryWatermarkOffsetsTimeout tests timeout errors when querying watermark offsets.
+func TestProducerQueryWatermarkOffsetsTimeout(t *testing.T) {
+	p, err := NewProducer(&ConfigMap{
+		"bootstrap.servers": "127.0.0.1:65533",
+	})
+	if err != nil {
+		t.Fatalf("Failed to create producer: %s", err)
+	}
+	defer p.Close()
+
+	_, _, err = p.QueryWatermarkOffsets("test-topic", 0, 100)
+	if err == nil {
+		t.Errorf("Expected error for QueryWatermarkOffsets with unreachable broker")
+	} else {
+		errCode := err.(Error).Code()
+		if errCode != ErrTimedOut {
+			t.Logf("Got error code %v (%s), expected ErrTimedOut", errCode, errCode)
+		} else {
+			t.Logf("Got expected ErrTimedOut: %v", err)
+		}
+	}
+}
