@@ -48,6 +48,7 @@ type BrokerMetadata struct {
 	ID   int32
 	Host string
 	Port int
+	Rack *string
 }
 
 // PartitionMetadata contains per-partition metadata
@@ -99,8 +100,11 @@ func getMetadata(H Handle, topic *string, allTopics bool, timeoutMs int) (*Metad
 	m.Brokers = make([]BrokerMetadata, cMd.broker_cnt)
 	for i := 0; i < int(cMd.broker_cnt); i++ {
 		b := C._getMetadata_broker_element(cMd, C.int(i))
-		m.Brokers[i] = BrokerMetadata{int32(b.id), C.GoString(b.host),
-			int(b.port)}
+		m.Brokers[i] = BrokerMetadata{
+			ID:   int32(b.id),
+			Host: C.GoString(b.host),
+			Port: int(b.port),
+		}
 	}
 
 	m.Topics = make(map[string]TopicMetadata, int(cMd.topic_cnt))
@@ -130,8 +134,11 @@ func getMetadata(H Handle, topic *string, allTopics bool, timeoutMs int) (*Metad
 		}
 	}
 
-	m.OriginatingBroker = BrokerMetadata{int32(cMd.orig_broker_id),
-		C.GoString(cMd.orig_broker_name), 0}
+	m.OriginatingBroker = BrokerMetadata{
+		ID:   int32(cMd.orig_broker_id),
+		Host: C.GoString(cMd.orig_broker_name),
+		Port: 0,
+	}
 
 	return &m, nil
 }

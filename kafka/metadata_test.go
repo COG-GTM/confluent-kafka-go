@@ -20,6 +20,33 @@ import (
 	"testing"
 )
 
+// TestBrokerMetadataRack tests the BrokerMetadata struct with the Rack field.
+func TestBrokerMetadataRack(t *testing.T) {
+	// Test BrokerMetadata without Rack (nil)
+	brokerWithoutRack := BrokerMetadata{
+		ID:   1,
+		Host: "localhost",
+		Port: 9092,
+	}
+	if brokerWithoutRack.Rack != nil {
+		t.Errorf("Expected Rack to be nil, got %v", brokerWithoutRack.Rack)
+	}
+
+	// Test BrokerMetadata with Rack
+	rackID := "rack1"
+	brokerWithRack := BrokerMetadata{
+		ID:   2,
+		Host: "localhost",
+		Port: 9093,
+		Rack: &rackID,
+	}
+	if brokerWithRack.Rack == nil {
+		t.Errorf("Expected Rack to be non-nil")
+	} else if *brokerWithRack.Rack != "rack1" {
+		t.Errorf("Expected Rack to be 'rack1', got '%s'", *brokerWithRack.Rack)
+	}
+}
+
 // TestMetadataAPIs dry-tests the Metadata APIs, no broker is needed.
 func TestMetadataAPIs(t *testing.T) {
 
