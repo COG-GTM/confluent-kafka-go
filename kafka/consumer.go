@@ -1012,8 +1012,10 @@ func cEventToRebalanceEvent(rkev *C.rd_kafka_event_t) Event {
 // and it wont close cleanly, so this error case should be visible
 // immediately to the application developer.
 //
-// In the polling case (not channel based consumer) the rebalance event
-// is returned in retval, else nil is returned.
+// In the polling case the rebalance event is passed to rebalanceCb if set,
+// and nil is always returned to eventPoll.
+// In the channel case with appRebalanceEnable && rebalanceCb == nil,
+// the rebalance event is returned.
 
 func (c *Consumer) handleRebalanceEvent(channel chan Event, rkev *C.rd_kafka_event_t) (retval Event) {
 
