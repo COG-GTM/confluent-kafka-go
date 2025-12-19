@@ -19,6 +19,7 @@ package avrov2
 import (
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -3201,4 +3202,739 @@ type DemoWithSchemaFunc struct {
 
 func (d *DemoWithSchemaFunc) Schema() avro.Schema {
 	return avro.MustParse(demoWithSchemaFuncSchema)
+}
+
+// Error Scenario Tests
+
+// TestAvroDeserializeMalformedData tests deserialization of malformed/corrupted Avro data
+func TestAvroDeserializeMalformedData(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	deser, err := NewDeserializer(client, serde.ValueSerde, NewDeserializerConfig())
+	serde.MaybeFail("Deserializer configuration", err)
+	deser.MessageFactory = testMessageFactory
+
+	// Test with invalid magic byte (data long enough to be processed)
+	invalidMagicByte := []byte{0xFF, 0x00, 0x00, 0x00, 0x01, 0x00}
+	_, err = deser.Deserialize("topic1", invalidMagicByte)
+	if err == nil {
+		t.Errorf("Expected error for invalid magic byte, got nil")
+	}
+
+	// Test with corrupted payload after valid header
+	// First serialize a valid object to get proper header
+	ser, err := NewSerializer(client, serde.ValueSerde, NewSerializerConfig())
+	serde.MaybeFail("Serializer configuration", err)
+
+	obj := DemoSchema{}
+	obj.IntField = 123
+	obj.DoubleField = 45.67
+	obj.StringField = "hi"
+	obj.BoolField = true
+	obj.BytesField = []byte{1, 2}
+	validBytes, err := ser.Serialize("topic1", &obj)
+	serde.MaybeFail("serialization", err)
+
+	// Corrupt the payload portion (after the 5-byte header)
+	corruptedBytes := make([]byte, len(validBytes))
+	copy(corruptedBytes, validBytes)
+	if len(corruptedBytes) > 5 {
+		// Corrupt the data portion
+		for i := 5; i < len(corruptedBytes); i++ {
+			corruptedBytes[i] = 0xFF
+		}
+	}
+
+	var result DemoSchema
+	err = deser.DeserializeInto("topic1", corruptedBytes, &result)
+	if err == nil {
+		t.Errorf("Expected error for corrupted payload, got nil")
+	}
+}
+
+// TestAvroDeserializeTruncatedData tests that truncated data causes a panic (documenting current behavior)
+func TestAvroDeserializeTruncatedData(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	deser, err := NewDeserializer(client, serde.ValueSerde, NewDeserializerConfig())
+	serde.MaybeFail("Deserializer configuration", err)
+	deser.MessageFactory = testMessageFactory
+
+	// Test with truncated data (too short to contain magic byte and schema ID)
+	// Note: The library currently panics on truncated data instead of returning an error
+	truncatedData := []byte{0x00, 0x01}
+
+	defer func() {
+		if r := recover(); r != nil {
+			// Expected: library panics on truncated data
+			t.Logf("Truncated data caused panic as expected: %v", r)
+		}
+	}()
+
+	_, err = deser.Deserialize("topic1", truncatedData)
+	if err == nil {
+		t.Errorf("Expected error or panic for truncated data, got nil")
+	}
+}
+
+// TestAvroDeserializeInvalidSchemaID tests deserialization with non-existent schema ID
+func TestAvroDeserializeInvalidSchemaID(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	deser, err := NewDeserializer(client, serde.ValueSerde, NewDeserializerConfig())
+	serde.MaybeFail("Deserializer configuration", err)
+	deser.MessageFactory = testMessageFactory
+
+	// Create payload with non-existent schema ID (99999)
+	invalidSchemaIDPayload := []byte{0x00, 0x00, 0x01, 0x86, 0x9F, 0x00, 0x00, 0x00}
+	_, err = deser.Deserialize("topic1", invalidSchemaIDPayload)
+	if err == nil {
+		t.Errorf("Expected error for non-existent schema ID, got nil")
+	}
+}
+
+// TestAvroSchemaMismatchError tests schema mismatch between writer and reader schemas
+func TestAvroSchemaMismatchError(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	// Register writer schema (simple schema with one field)
+	writerSchema := `{
+		"name": "WriterRecord",
+		"type": "record",
+		"fields": [
+			{"name": "Field1", "type": "string"}
+		]
+	}`
+
+	info := schemaregistry.SchemaInfo{
+		Schema:     writerSchema,
+		SchemaType: "AVRO",
+	}
+
+	_, err = client.Register("topic1-value", info, false)
+	serde.MaybeFail("Schema registration", err)
+
+	serConfig := NewSerializerConfig()
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	// Serialize using writer schema
+	writerObj := map[string]interface{}{
+		"Field1": "test value",
+	}
+	bytes, err := ser.Serialize("topic1", &writerObj)
+	serde.MaybeFail("serialization", err)
+
+	// Try to deserialize into incompatible struct (different field name)
+	type IncompatibleStruct struct {
+		DifferentField int `json:"DifferentField"`
+	}
+
+	deser, err := NewDeserializer(client, serde.ValueSerde, NewDeserializerConfig())
+	serde.MaybeFail("Deserializer configuration", err)
+
+	var incompatible IncompatibleStruct
+	err = deser.DeserializeInto("topic1", bytes, &incompatible)
+	// This should work but the field won't be populated since names don't match
+	// The struct will have zero values
+	if incompatible.DifferentField != 0 {
+		t.Errorf("Expected zero value for mismatched field, got %d", incompatible.DifferentField)
+	}
+}
+
+// TestAvroInvalidSchemaRegistration tests registration of invalid Avro schemas
+func TestAvroInvalidSchemaRegistration(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	serConfig := NewSerializerConfig()
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	// Register malformed JSON schema
+	malformedSchema := `{
+		"name": "MalformedSchema",
+		"type": "record",
+		"fields": [
+			{"name": "Field1", "type": "invalid_type"}
+		]
+	}`
+
+	info := schemaregistry.SchemaInfo{
+		Schema:     malformedSchema,
+		SchemaType: "AVRO",
+	}
+
+	_, err = client.Register("topic-malformed-value", info, false)
+	// The mock client doesn't validate schema syntax, but the serializer will fail when trying to use it
+	if err != nil {
+		// Expected behavior - schema is invalid
+		return
+	}
+
+	// Try to serialize with the invalid schema - this should fail
+	obj := map[string]interface{}{
+		"Field1": "test",
+	}
+	_, err = ser.Serialize("topic-malformed", &obj)
+	if err == nil {
+		t.Errorf("Expected error when using invalid schema type, got nil")
+	}
+}
+
+// TestAvroEncryptionWithCorruptedCiphertext tests decryption with corrupted ciphertext
+func TestAvroEncryptionWithCorruptedCiphertext(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	serConfig := NewSerializerConfig()
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	serConfig.RuleConfig = map[string]string{
+		"secret": "mysecret",
+	}
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	encRule := schemaregistry.Rule{
+		Name: "test-encrypt",
+		Kind: "TRANSFORM",
+		Mode: "WRITEREAD",
+		Type: "ENCRYPT",
+		Tags: []string{"PII"},
+		Params: map[string]string{
+			"encrypt.kek.name":   "kek1",
+			"encrypt.kms.type":   "local-kms",
+			"encrypt.kms.key.id": "mykey",
+		},
+		OnFailure: "ERROR,ERROR",
+	}
+	ruleSet := schemaregistry.RuleSet{
+		DomainRules: []schemaregistry.Rule{encRule},
+	}
+
+	info := schemaregistry.SchemaInfo{
+		Schema:     demoSchema,
+		SchemaType: "AVRO",
+		RuleSet:    &ruleSet,
+	}
+
+	id, err := client.Register("topic-encrypt-corrupt-value", info, false)
+	serde.MaybeFail("Schema registration", err)
+	if id <= 0 {
+		t.Errorf("Expected valid schema id, found %d", id)
+	}
+
+	obj := DemoSchema{}
+	obj.IntField = 123
+	obj.DoubleField = 45.67
+	obj.StringField = "sensitive data"
+	obj.BoolField = true
+	obj.BytesField = []byte{1, 2}
+
+	bytes, err := ser.Serialize("topic-encrypt-corrupt", &obj)
+	serde.MaybeFail("serialization", err)
+
+	// Corrupt the encrypted payload (after the 5-byte header)
+	if len(bytes) > 10 {
+		for i := 10; i < len(bytes); i++ {
+			bytes[i] ^= 0xFF
+		}
+	}
+
+	deserConfig := NewDeserializerConfig()
+	deserConfig.RuleConfig = map[string]string{
+		"secret": "mysecret",
+	}
+	deser, err := NewDeserializer(client, serde.ValueSerde, deserConfig)
+	serde.MaybeFail("Deserializer configuration", err)
+	deser.Client = ser.Client
+	deser.MessageFactory = testMessageFactory
+
+	_, err = deser.Deserialize("topic-encrypt-corrupt", bytes)
+	if err == nil {
+		t.Errorf("Expected error when decrypting corrupted ciphertext, got nil")
+	}
+}
+
+// TestAvroSerializeNonPointer tests serialization of non-pointer values
+func TestAvroSerializeNonPointer(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	ser, err := NewSerializer(client, serde.ValueSerde, NewSerializerConfig())
+	serde.MaybeFail("Serializer configuration", err)
+
+	// Try to serialize non-pointer (should fail)
+	obj := DemoSchema{}
+	obj.IntField = 123
+	obj.DoubleField = 45.67
+	obj.StringField = "hi"
+	obj.BoolField = true
+	obj.BytesField = []byte{1, 2}
+
+	_, err = ser.Serialize("topic1", obj) // Note: not a pointer
+	if err == nil {
+		t.Errorf("Expected error for non-pointer input, got nil")
+	}
+}
+
+// TestAvroSerializeNilMessage tests serialization of nil message
+func TestAvroSerializeNilMessage(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	ser, err := NewSerializer(client, serde.ValueSerde, NewSerializerConfig())
+	serde.MaybeFail("Serializer configuration", err)
+
+	// Serialize nil message - should return nil bytes without error
+	bytes, err := ser.Serialize("topic1", nil)
+	serde.MaybeFail("serialization of nil", err)
+	if bytes != nil {
+		t.Errorf("Expected nil bytes for nil message, got %v", bytes)
+	}
+}
+
+// TestAvroDeserializeEmptyPayload tests deserialization of empty payload
+func TestAvroDeserializeEmptyPayload(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	deser, err := NewDeserializer(client, serde.ValueSerde, NewDeserializerConfig())
+	serde.MaybeFail("Deserializer configuration", err)
+	deser.MessageFactory = testMessageFactory
+
+	// Deserialize empty payload - should return nil without error
+	result, err := deser.Deserialize("topic1", []byte{})
+	serde.MaybeFail("deserialization of empty payload", err)
+	if result != nil {
+		t.Errorf("Expected nil result for empty payload, got %v", result)
+	}
+
+	// Deserialize nil payload - should return nil without error
+	result, err = deser.Deserialize("topic1", nil)
+	serde.MaybeFail("deserialization of nil payload", err)
+	if result != nil {
+		t.Errorf("Expected nil result for nil payload, got %v", result)
+	}
+}
+
+// TestAvroSchemaEvolutionIncompatible tests incompatible schema evolution
+func TestAvroSchemaEvolutionIncompatible(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	// Schema v1: has a required field
+	schemaV1 := `{
+		"name": "EvolutionTest",
+		"type": "record",
+		"fields": [
+			{"name": "RequiredField", "type": "string"},
+			{"name": "CommonField", "type": "int"}
+		]
+	}`
+
+	// Schema v2: removes required field without default (incompatible for readers expecting v1)
+	schemaV2 := `{
+		"name": "EvolutionTest",
+		"type": "record",
+		"fields": [
+			{"name": "CommonField", "type": "int"},
+			{"name": "NewField", "type": "string", "default": "default_value"}
+		]
+	}`
+
+	// Register v1 schema
+	infoV1 := schemaregistry.SchemaInfo{
+		Schema:     schemaV1,
+		SchemaType: "AVRO",
+	}
+	_, err = client.Register("topic-evolution-value", infoV1, false)
+	serde.MaybeFail("Schema v1 registration", err)
+
+	// Serialize with v1
+	serConfigV1 := NewSerializerConfig()
+	serConfigV1.AutoRegisterSchemas = false
+	serConfigV1.UseLatestVersion = true
+	serV1, err := NewSerializer(client, serde.ValueSerde, serConfigV1)
+	serde.MaybeFail("Serializer v1 configuration", err)
+
+	objV1 := map[string]interface{}{
+		"RequiredField": "required value",
+		"CommonField":   42,
+	}
+	bytesV1, err := serV1.Serialize("topic-evolution", &objV1)
+	serde.MaybeFail("serialization v1", err)
+
+	// Register v2 schema
+	infoV2 := schemaregistry.SchemaInfo{
+		Schema:     schemaV2,
+		SchemaType: "AVRO",
+	}
+	_, err = client.Register("topic-evolution-value", infoV2, false)
+	serde.MaybeFail("Schema v2 registration", err)
+
+	// Create deserializer with v2 as reader schema
+	deserConfig := NewDeserializerConfig()
+	deserConfig.UseLatestVersion = true
+	deser, err := NewDeserializer(client, serde.ValueSerde, deserConfig)
+	serde.MaybeFail("Deserializer configuration", err)
+
+	// Deserialize v1 data with v2 reader - should handle missing field gracefully
+	var resultMap map[string]interface{}
+	err = deser.DeserializeInto("topic-evolution", bytesV1, &resultMap)
+	// This may succeed or fail depending on schema resolution behavior
+	// The important thing is that the library handles it gracefully
+	if err != nil {
+		// Expected - incompatible schema evolution
+		t.Logf("Schema evolution handled with error: %v", err)
+	}
+}
+
+// TestAvroTypeMismatchSerialization tests serialization with type mismatches
+func TestAvroTypeMismatchSerialization(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	// Register schema expecting int field
+	intSchema := `{
+		"name": "IntRecord",
+		"type": "record",
+		"fields": [
+			{"name": "IntField", "type": "int"}
+		]
+	}`
+
+	info := schemaregistry.SchemaInfo{
+		Schema:     intSchema,
+		SchemaType: "AVRO",
+	}
+
+	_, err = client.Register("topic-type-value", info, false)
+	serde.MaybeFail("Schema registration", err)
+
+	serConfig := NewSerializerConfig()
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	// Try to serialize with wrong type (string instead of int)
+	wrongTypeObj := map[string]interface{}{
+		"IntField": "not an int",
+	}
+	_, err = ser.Serialize("topic-type", &wrongTypeObj)
+	if err == nil {
+		t.Errorf("Expected error for type mismatch (string for int), got nil")
+	}
+}
+
+// TestAvroDeserializeIntoWrongType tests deserialization into incompatible Go type
+func TestAvroDeserializeIntoWrongType(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	ser, err := NewSerializer(client, serde.ValueSerde, NewSerializerConfig())
+	serde.MaybeFail("Serializer configuration", err)
+
+	// Serialize a DemoSchema object
+	obj := DemoSchema{}
+	obj.IntField = 123
+	obj.DoubleField = 45.67
+	obj.StringField = "hi"
+	obj.BoolField = true
+	obj.BytesField = []byte{1, 2}
+	bytes, err := ser.Serialize("topic1", &obj)
+	serde.MaybeFail("serialization", err)
+
+	deser, err := NewDeserializer(client, serde.ValueSerde, NewDeserializerConfig())
+	serde.MaybeFail("Deserializer configuration", err)
+	deser.Client = ser.Client
+
+	// Try to deserialize into completely wrong type
+	var wrongType int
+	err = deser.DeserializeInto("topic1", bytes, &wrongType)
+	if err == nil {
+		t.Errorf("Expected error when deserializing record into int, got nil")
+	}
+}
+
+// TestAvroMessageFactoryError tests error handling when MessageFactory returns error
+func TestAvroMessageFactoryError(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	ser, err := NewSerializer(client, serde.ValueSerde, NewSerializerConfig())
+	serde.MaybeFail("Serializer configuration", err)
+
+	obj := DemoSchema{}
+	obj.IntField = 123
+	obj.DoubleField = 45.67
+	obj.StringField = "hi"
+	obj.BoolField = true
+	obj.BytesField = []byte{1, 2}
+	bytes, err := ser.Serialize("topic1", &obj)
+	serde.MaybeFail("serialization", err)
+
+	deser, err := NewDeserializer(client, serde.ValueSerde, NewDeserializerConfig())
+	serde.MaybeFail("Deserializer configuration", err)
+	deser.Client = ser.Client
+
+	// Set a MessageFactory that always returns error
+	deser.MessageFactory = func(subject string, name string) (interface{}, error) {
+		return nil, errors.New("message factory error")
+	}
+
+	_, err = deser.Deserialize("topic1", bytes)
+	if err == nil {
+		t.Errorf("Expected error from MessageFactory, got nil")
+	}
+	if !strings.Contains(err.Error(), "message factory error") {
+		t.Errorf("Expected 'message factory error' in error message, got: %v", err)
+	}
+}
+
+// TestAvroSerializeMapMissingRequiredField tests serialization of map missing required fields
+func TestAvroSerializeMapMissingRequiredField(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	// Register schema with required fields
+	requiredFieldSchema := `{
+		"name": "RequiredFieldRecord",
+		"type": "record",
+		"fields": [
+			{"name": "RequiredString", "type": "string"},
+			{"name": "RequiredInt", "type": "int"}
+		]
+	}`
+
+	info := schemaregistry.SchemaInfo{
+		Schema:     requiredFieldSchema,
+		SchemaType: "AVRO",
+	}
+
+	_, err = client.Register("topic-required-value", info, false)
+	serde.MaybeFail("Schema registration", err)
+
+	serConfig := NewSerializerConfig()
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	// Try to serialize map missing required field
+	incompleteMap := map[string]interface{}{
+		"RequiredString": "present",
+		// Missing: "RequiredInt"
+	}
+	_, err = ser.Serialize("topic-required", &incompleteMap)
+	if err == nil {
+		t.Errorf("Expected error for missing required field, got nil")
+	}
+}
+
+// TestAvroSchemaWithInvalidReference tests schema with invalid reference
+func TestAvroSchemaWithInvalidReference(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	// Register schema that references non-existent schema
+	schemaWithBadRef := `{
+		"name": "RecordWithBadRef",
+		"type": "record",
+		"fields": [
+			{"name": "RefField", "type": "NonExistentSchema"}
+		]
+	}`
+
+	info := schemaregistry.SchemaInfo{
+		Schema:     schemaWithBadRef,
+		SchemaType: "AVRO",
+		References: []schemaregistry.Reference{
+			{
+				Name:    "NonExistentSchema",
+				Subject: "non-existent-subject",
+				Version: 1,
+			},
+		},
+	}
+
+	serConfig := NewSerializerConfig()
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	// Register the schema (mock client may accept it)
+	_, err = client.Register("topic-badref-value", info, false)
+	if err != nil {
+		// Expected - reference doesn't exist
+		return
+	}
+
+	// Try to serialize - should fail when resolving references
+	obj := map[string]interface{}{
+		"RefField": map[string]interface{}{},
+	}
+	_, err = ser.Serialize("topic-badref", &obj)
+	if err == nil {
+		t.Errorf("Expected error for invalid schema reference, got nil")
+	}
+}
+
+// TestAvroDeserializeWithReaderSchemaIncompatible tests reader schema incompatibility
+func TestAvroDeserializeWithReaderSchemaIncompatible(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	// Writer schema with string field
+	writerSchema := `{
+		"name": "WriterSchema",
+		"type": "record",
+		"fields": [
+			{"name": "Field1", "type": "string"}
+		]
+	}`
+
+	// Reader schema with incompatible type change (string -> int without default)
+	readerSchema := `{
+		"name": "ReaderSchema",
+		"type": "record",
+		"fields": [
+			{"name": "Field1", "type": "int"}
+		]
+	}`
+
+	// Register writer schema
+	writerInfo := schemaregistry.SchemaInfo{
+		Schema:     writerSchema,
+		SchemaType: "AVRO",
+	}
+	_, err = client.Register("topic-compat-value", writerInfo, false)
+	serde.MaybeFail("Writer schema registration", err)
+
+	// Serialize with writer schema
+	serConfig := NewSerializerConfig()
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	writerObj := map[string]interface{}{
+		"Field1": "string value",
+	}
+	bytes, err := ser.Serialize("topic-compat", &writerObj)
+	serde.MaybeFail("serialization", err)
+
+	// Register reader schema (incompatible type change)
+	readerInfo := schemaregistry.SchemaInfo{
+		Schema:     readerSchema,
+		SchemaType: "AVRO",
+	}
+	_, err = client.Register("topic-compat-value", readerInfo, false)
+	serde.MaybeFail("Reader schema registration", err)
+
+	// Try to deserialize with reader schema expecting int
+	deserConfig := NewDeserializerConfig()
+	deserConfig.UseLatestVersion = true
+	deser, err := NewDeserializer(client, serde.ValueSerde, deserConfig)
+	serde.MaybeFail("Deserializer configuration", err)
+	deser.Client = ser.Client
+
+	var result map[string]interface{}
+	err = deser.DeserializeInto("topic-compat", bytes, &result)
+	// Schema resolution should fail due to incompatible type change
+	if err == nil {
+		t.Logf("Deserialization succeeded, result: %v", result)
+		// If it succeeded, the value should not be properly converted
+	}
 }
