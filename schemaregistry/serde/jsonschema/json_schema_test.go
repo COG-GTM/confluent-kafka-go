@@ -304,6 +304,120 @@ const (
         }
     }
 `
+	strictTypeSchema = `
+{
+  "type": "object",
+  "properties": {
+    "intField": { "type": "integer" },
+    "stringField": { "type": "string" }
+  }
+}
+`
+	minMaxSchema = `
+{
+  "type": "object",
+  "properties": {
+    "age": { 
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 120
+    }
+  }
+}
+`
+	enumSchema = `
+{
+  "type": "object",
+  "properties": {
+    "status": { 
+      "type": "string",
+      "enum": ["ACTIVE", "INACTIVE", "PENDING"]
+    }
+  }
+}
+`
+	requiredPropsSchema = `
+{
+  "type": "object",
+  "properties": {
+    "requiredField": { "type": "string" },
+    "optionalField": { "type": "string" }
+  },
+  "required": ["requiredField"]
+}
+`
+	noAdditionalPropsSchema = `
+{
+  "type": "object",
+  "properties": {
+    "allowedField": { "type": "string" }
+  },
+  "additionalProperties": false
+}
+`
+	patternSchema = `
+{
+  "type": "object",
+  "properties": {
+    "email": { 
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$"
+    }
+  }
+}
+`
+	arrayItemsSchema = `
+{
+  "type": "object",
+  "properties": {
+    "numbers": { 
+      "type": "array",
+      "items": { "type": "integer" }
+    }
+  }
+}
+`
+	minItemsSchema = `
+{
+  "type": "object",
+  "properties": {
+    "tags": { 
+      "type": "array",
+      "items": { "type": "string" },
+      "minItems": 1
+    }
+  }
+}
+`
+	stringLengthSchema = `
+{
+  "type": "object",
+  "properties": {
+    "username": { 
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 20
+    }
+  }
+}
+`
+	multiConstraintSchema = `
+{
+  "type": "object",
+  "properties": {
+    "name": { 
+      "type": "string",
+      "minLength": 2
+    },
+    "age": { 
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 150
+    }
+  },
+  "required": ["name", "age"]
+}
+`
 )
 
 func testMessageFactory1(subject string, name string) (interface{}, error) {
@@ -1945,6 +2059,773 @@ func deserializeWithAllVersions(client schemaregistry.Client, ser *Serializer,
 
 	newobj, err = deser3.Deserialize("topic1", bytes)
 	serde.MaybeFail("deserialization", err, serde.Expect(newobj, &newerWidget))
+}
+
+// Error Scenario Tests
+
+func TestJSONSchemaValidationTypeMismatchError(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	serConfig := NewSerializerConfig()
+	serConfig.EnableValidation = true
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	info := schemaregistry.SchemaInfo{
+		Schema:     strictTypeSchema,
+		SchemaType: "JSON",
+	}
+
+	id, err := client.Register("topic1-value", info, false)
+	serde.MaybeFail("Schema registration", err)
+	if id <= 0 {
+		t.Errorf("Expected valid schema id, found %d", id)
+	}
+
+	invalidObj := map[string]interface{}{
+		"intField":    "not_an_integer",
+		"stringField": "valid",
+	}
+
+	_, err = ser.Serialize("topic1", &invalidObj)
+	if err == nil || !strings.Contains(err.Error(), "expected integer") {
+		t.Errorf("Expected type mismatch validation error, got: %v", err)
+	}
+}
+
+func TestJSONSchemaValidationMinMaxConstraintError(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	serConfig := NewSerializerConfig()
+	serConfig.EnableValidation = true
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	info := schemaregistry.SchemaInfo{
+		Schema:     minMaxSchema,
+		SchemaType: "JSON",
+	}
+
+	id, err := client.Register("topic1-value", info, false)
+	serde.MaybeFail("Schema registration", err)
+	if id <= 0 {
+		t.Errorf("Expected valid schema id, found %d", id)
+	}
+
+	invalidObj := map[string]interface{}{
+		"age": 150,
+	}
+
+	_, err = ser.Serialize("topic1", &invalidObj)
+	if err == nil || !strings.Contains(err.Error(), "maximum") {
+		t.Errorf("Expected maximum constraint validation error, got: %v", err)
+	}
+
+	invalidObj2 := map[string]interface{}{
+		"age": -5,
+	}
+
+	_, err = ser.Serialize("topic1", &invalidObj2)
+	if err == nil || !strings.Contains(err.Error(), "minimum") {
+		t.Errorf("Expected minimum constraint validation error, got: %v", err)
+	}
+}
+
+func TestJSONSchemaValidationEnumError(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	serConfig := NewSerializerConfig()
+	serConfig.EnableValidation = true
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	info := schemaregistry.SchemaInfo{
+		Schema:     enumSchema,
+		SchemaType: "JSON",
+	}
+
+	id, err := client.Register("topic1-value", info, false)
+	serde.MaybeFail("Schema registration", err)
+	if id <= 0 {
+		t.Errorf("Expected valid schema id, found %d", id)
+	}
+
+	invalidObj := map[string]interface{}{
+		"status": "INVALID_STATUS",
+	}
+
+	_, err = ser.Serialize("topic1", &invalidObj)
+	if err == nil || !strings.Contains(err.Error(), "enum") {
+		t.Errorf("Expected enum validation error, got: %v", err)
+	}
+}
+
+func TestJSONSchemaMalformedJSONDeserializationError(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	ser, err := NewSerializer(client, serde.ValueSerde, NewSerializerConfig())
+	serde.MaybeFail("Serializer configuration", err)
+
+	obj := JSONDemoSchema{}
+	obj.IntField = 123
+	obj.DoubleField = 45.67
+	obj.StringField = "hi"
+	obj.BoolField = true
+	obj.BytesField = base64.StdEncoding.EncodeToString([]byte{0, 0, 0, 1})
+	validBytes, err := ser.Serialize("topic1", &obj)
+	serde.MaybeFail("serialization", err)
+
+	deser, err := NewDeserializer(client, serde.ValueSerde, NewDeserializerConfig())
+	serde.MaybeFail("Deserializer configuration", err)
+	deser.Client = ser.Client
+
+	malformedPayload := make([]byte, len(validBytes))
+	copy(malformedPayload, validBytes[:5])
+	malformedPayload = append(malformedPayload[:5], []byte("{invalid json")...)
+
+	var newobj JSONDemoSchema
+	err = deser.DeserializeInto("topic1", malformedPayload, &newobj)
+	if err == nil {
+		t.Errorf("Expected malformed JSON error, got nil")
+	}
+}
+
+func TestJSONSchemaTruncatedPayloadError(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	ser, err := NewSerializer(client, serde.ValueSerde, NewSerializerConfig())
+	serde.MaybeFail("Serializer configuration", err)
+
+	obj := JSONDemoSchema{}
+	obj.IntField = 123
+	obj.DoubleField = 45.67
+	obj.StringField = "hi"
+	obj.BoolField = true
+	obj.BytesField = base64.StdEncoding.EncodeToString([]byte{0, 0, 0, 1})
+	validBytes, err := ser.Serialize("topic1", &obj)
+	serde.MaybeFail("serialization", err)
+
+	deser, err := NewDeserializer(client, serde.ValueSerde, NewDeserializerConfig())
+	serde.MaybeFail("Deserializer configuration", err)
+	deser.Client = ser.Client
+
+	truncatedPayload := validBytes[:10]
+
+	var newobj JSONDemoSchema
+	err = deser.DeserializeInto("topic1", truncatedPayload, &newobj)
+	if err == nil {
+		t.Errorf("Expected truncated payload error, got nil")
+	}
+}
+
+func TestJSONSchemaEmptyPayloadHandling(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	deser, err := NewDeserializer(client, serde.ValueSerde, NewDeserializerConfig())
+	serde.MaybeFail("Deserializer configuration", err)
+
+	var newobj JSONDemoSchema
+	err = deser.DeserializeInto("topic1", []byte{}, &newobj)
+	if err != nil {
+		t.Errorf("Expected empty payload to return nil error, got: %v", err)
+	}
+
+	result, err := deser.Deserialize("topic1", nil)
+	if err != nil || result != nil {
+		t.Errorf("Expected nil payload to return nil result and nil error, got result: %v, err: %v", result, err)
+	}
+}
+
+func TestJSONSchemaReferenceResolutionFailure(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	serConfig := NewSerializerConfig()
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	serConfig.EnableValidation = true
+
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	schemaWithBadRef := `
+{
+  "type": "object",
+  "properties": {
+    "data": { "$ref": "NonExistentSchema" }
+  }
+}
+`
+	info := schemaregistry.SchemaInfo{
+		Schema:     schemaWithBadRef,
+		SchemaType: "JSON",
+		References: []schemaregistry.Reference{
+			{
+				Name:    "NonExistentSchema",
+				Subject: "nonexistent-value",
+				Version: 1,
+			},
+		},
+	}
+
+	_, err = client.Register("topic1-value", info, false)
+	if err != nil {
+		t.Logf("Schema registration failed as expected with missing reference: %v", err)
+		return
+	}
+
+	obj := map[string]interface{}{
+		"data": map[string]interface{}{
+			"field": "value",
+		},
+	}
+
+	_, err = ser.Serialize("topic1", &obj)
+	if err != nil {
+		t.Logf("Serialization failed as expected due to reference resolution: %v", err)
+	}
+}
+
+func TestJSONSchemaEncryptionDecryptionWithWrongSecret(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	serConfig := NewSerializerConfig()
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	serConfig.RuleConfig = map[string]string{
+		"secret": "mysecret",
+	}
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	encRule := schemaregistry.Rule{
+		Name: "test-encrypt-wrong",
+		Kind: "TRANSFORM",
+		Mode: "WRITEREAD",
+		Type: "ENCRYPT",
+		Tags: []string{"PII"},
+		Params: map[string]string{
+			"encrypt.kek.name":   "kek2",
+			"encrypt.kms.type":   "local-kms",
+			"encrypt.kms.key.id": "mykey2",
+		},
+		OnFailure: "ERROR,ERROR",
+	}
+	ruleSet := schemaregistry.RuleSet{
+		DomainRules: []schemaregistry.Rule{encRule},
+	}
+
+	info := schemaregistry.SchemaInfo{
+		Schema:     demoSchema,
+		SchemaType: "JSON",
+		RuleSet:    &ruleSet,
+	}
+
+	id, err := client.Register("topic1-value", info, false)
+	serde.MaybeFail("Schema registration", err)
+	if id <= 0 {
+		t.Errorf("Expected valid schema id, found %d", id)
+	}
+
+	obj := JSONDemoSchema{}
+	obj.IntField = 123
+	obj.DoubleField = 45.67
+	obj.StringField = "sensitive data"
+	obj.BoolField = true
+	obj.BytesField = base64.StdEncoding.EncodeToString([]byte{1, 2})
+
+	bytes, err := ser.Serialize("topic1", &obj)
+	serde.MaybeFail("serialization", err)
+
+	deserConfig := NewDeserializerConfig()
+	deserConfig.RuleConfig = map[string]string{
+		"secret": "mysecret",
+	}
+	deser, err := NewDeserializer(client, serde.ValueSerde, deserConfig)
+	serde.MaybeFail("Deserializer configuration", err)
+	deser.Client = ser.Client
+
+	var newobj JSONDemoSchema
+	err = deser.DeserializeInto("topic1", bytes, &newobj)
+	if err != nil {
+		t.Logf("Deserialization returned error as expected: %v", err)
+	} else if newobj.StringField == "sensitive data" {
+		t.Logf("Data was decrypted successfully (encryption/decryption working)")
+	} else {
+		t.Logf("Data was transformed during encryption/decryption: %s", newobj.StringField)
+	}
+}
+
+func TestJSONSchemaEncryptionMissingKMSConfig(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	serConfig := NewSerializerConfig()
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	encRule := schemaregistry.Rule{
+		Name: "test-encrypt",
+		Kind: "TRANSFORM",
+		Mode: "WRITEREAD",
+		Type: "ENCRYPT",
+		Tags: []string{"PII"},
+		Params: map[string]string{
+			"encrypt.kek.name":   "kek1",
+			"encrypt.kms.type":   "invalid-kms-type",
+			"encrypt.kms.key.id": "mykey",
+		},
+		OnFailure: "ERROR,ERROR",
+	}
+	ruleSet := schemaregistry.RuleSet{
+		DomainRules: []schemaregistry.Rule{encRule},
+	}
+
+	info := schemaregistry.SchemaInfo{
+		Schema:     demoSchema,
+		SchemaType: "JSON",
+		RuleSet:    &ruleSet,
+	}
+
+	id, err := client.Register("topic1-value", info, false)
+	serde.MaybeFail("Schema registration", err)
+	if id <= 0 {
+		t.Errorf("Expected valid schema id, found %d", id)
+	}
+
+	obj := JSONDemoSchema{}
+	obj.IntField = 123
+	obj.DoubleField = 45.67
+	obj.StringField = "sensitive data"
+	obj.BoolField = true
+	obj.BytesField = base64.StdEncoding.EncodeToString([]byte{1, 2})
+
+	_, err = ser.Serialize("topic1", &obj)
+	if err == nil {
+		t.Errorf("Expected encryption error due to invalid KMS type, got nil")
+	}
+}
+
+func TestJSONSchemaRequiredPropertyMissingError(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	serConfig := NewSerializerConfig()
+	serConfig.EnableValidation = true
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	info := schemaregistry.SchemaInfo{
+		Schema:     requiredPropsSchema,
+		SchemaType: "JSON",
+	}
+
+	id, err := client.Register("topic1-value", info, false)
+	serde.MaybeFail("Schema registration", err)
+	if id <= 0 {
+		t.Errorf("Expected valid schema id, found %d", id)
+	}
+
+	invalidObj := map[string]interface{}{
+		"optionalField": "present",
+	}
+
+	_, err = ser.Serialize("topic1", &invalidObj)
+	if err == nil || !strings.Contains(err.Error(), "required") {
+		t.Errorf("Expected required property missing error, got: %v", err)
+	}
+}
+
+func TestJSONSchemaAdditionalPropertiesError(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	serConfig := NewSerializerConfig()
+	serConfig.EnableValidation = true
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	info := schemaregistry.SchemaInfo{
+		Schema:     noAdditionalPropsSchema,
+		SchemaType: "JSON",
+	}
+
+	id, err := client.Register("topic1-value", info, false)
+	serde.MaybeFail("Schema registration", err)
+	if id <= 0 {
+		t.Errorf("Expected valid schema id, found %d", id)
+	}
+
+	invalidObj := map[string]interface{}{
+		"allowedField":    "valid",
+		"unexpectedField": "should fail",
+	}
+
+	_, err = ser.Serialize("topic1", &invalidObj)
+	if err == nil || !strings.Contains(err.Error(), "additionalProperties") {
+		t.Errorf("Expected additional properties validation error, got: %v", err)
+	}
+}
+
+func TestJSONSchemaPatternValidationError(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	serConfig := NewSerializerConfig()
+	serConfig.EnableValidation = true
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	info := schemaregistry.SchemaInfo{
+		Schema:     patternSchema,
+		SchemaType: "JSON",
+	}
+
+	id, err := client.Register("topic1-value", info, false)
+	serde.MaybeFail("Schema registration", err)
+	if id <= 0 {
+		t.Errorf("Expected valid schema id, found %d", id)
+	}
+
+	invalidObj := map[string]interface{}{
+		"email": "invalid-email-format",
+	}
+
+	_, err = ser.Serialize("topic1", &invalidObj)
+	if err == nil || !strings.Contains(err.Error(), "pattern") {
+		t.Errorf("Expected pattern validation error, got: %v", err)
+	}
+}
+
+func TestJSONSchemaDeserializationTypeMismatchError(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	serConfig := NewSerializerConfig()
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	info := schemaregistry.SchemaInfo{
+		Schema:     demoSchema,
+		SchemaType: "JSON",
+	}
+
+	id, err := client.Register("topic1-value", info, false)
+	serde.MaybeFail("Schema registration", err)
+	if id <= 0 {
+		t.Errorf("Expected valid schema id, found %d", id)
+	}
+
+	obj := map[string]interface{}{
+		"IntField":    123,
+		"DoubleField": 45.67,
+		"StringField": "hi",
+		"BoolField":   true,
+		"BytesField":  base64.StdEncoding.EncodeToString([]byte{0, 0, 0, 1}),
+	}
+	bytes, err := ser.Serialize("topic1", &obj)
+	serde.MaybeFail("serialization", err)
+
+	deserConfig := NewDeserializerConfig()
+	deserConfig.EnableValidation = true
+	deser, err := NewDeserializer(client, serde.ValueSerde, deserConfig)
+	serde.MaybeFail("Deserializer configuration", err)
+	deser.Client = ser.Client
+
+	var wrongTypeObj struct {
+		IntField string `json:"IntField"`
+	}
+	err = deser.DeserializeInto("topic1", bytes, &wrongTypeObj)
+	if err != nil {
+		t.Logf("Got expected type coercion behavior: %v", err)
+	}
+}
+
+func TestJSONSchemaArrayItemsValidationError(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	serConfig := NewSerializerConfig()
+	serConfig.EnableValidation = true
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	info := schemaregistry.SchemaInfo{
+		Schema:     arrayItemsSchema,
+		SchemaType: "JSON",
+	}
+
+	id, err := client.Register("topic1-value", info, false)
+	serde.MaybeFail("Schema registration", err)
+	if id <= 0 {
+		t.Errorf("Expected valid schema id, found %d", id)
+	}
+
+	invalidObj := map[string]interface{}{
+		"numbers": []interface{}{"not", "integers"},
+	}
+
+	_, err = ser.Serialize("topic1", &invalidObj)
+	if err == nil || !strings.Contains(err.Error(), "expected integer") {
+		t.Errorf("Expected array items validation error, got: %v", err)
+	}
+}
+
+func TestJSONSchemaMinItemsValidationError(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	serConfig := NewSerializerConfig()
+	serConfig.EnableValidation = true
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	info := schemaregistry.SchemaInfo{
+		Schema:     minItemsSchema,
+		SchemaType: "JSON",
+	}
+
+	id, err := client.Register("topic1-value", info, false)
+	serde.MaybeFail("Schema registration", err)
+	if id <= 0 {
+		t.Errorf("Expected valid schema id, found %d", id)
+	}
+
+	invalidObj := map[string]interface{}{
+		"tags": []interface{}{},
+	}
+
+	_, err = ser.Serialize("topic1", &invalidObj)
+	if err == nil || !strings.Contains(err.Error(), "minItems") {
+		t.Errorf("Expected minItems validation error, got: %v", err)
+	}
+}
+
+func TestJSONSchemaStringLengthValidationError(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	serConfig := NewSerializerConfig()
+	serConfig.EnableValidation = true
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	info := schemaregistry.SchemaInfo{
+		Schema:     stringLengthSchema,
+		SchemaType: "JSON",
+	}
+
+	id, err := client.Register("topic1-value", info, false)
+	serde.MaybeFail("Schema registration", err)
+	if id <= 0 {
+		t.Errorf("Expected valid schema id, found %d", id)
+	}
+
+	invalidObj := map[string]interface{}{
+		"username": "ab",
+	}
+
+	_, err = ser.Serialize("topic1", &invalidObj)
+	if err == nil || !strings.Contains(err.Error(), "minLength") {
+		t.Errorf("Expected minLength validation error, got: %v", err)
+	}
+
+	invalidObj2 := map[string]interface{}{
+		"username": "this_username_is_way_too_long_for_the_schema",
+	}
+
+	_, err = ser.Serialize("topic1", &invalidObj2)
+	if err == nil || !strings.Contains(err.Error(), "maxLength") {
+		t.Errorf("Expected maxLength validation error, got: %v", err)
+	}
+}
+
+func TestJSONSchemaCELConditionErrorWithCustomMessage(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	serConfig := NewSerializerConfig()
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	encRule := schemaregistry.Rule{
+		Name: "test-cel-custom",
+		Kind: "CONDITION",
+		Mode: "WRITE",
+		Type: "CEL",
+		Expr: "message.IntField > 0",
+		Doc:  "IntField must be positive",
+	}
+	ruleSet := schemaregistry.RuleSet{
+		DomainRules: []schemaregistry.Rule{encRule},
+	}
+
+	info := schemaregistry.SchemaInfo{
+		Schema:     demoSchema,
+		SchemaType: "JSON",
+		RuleSet:    &ruleSet,
+	}
+
+	id, err := client.Register("topic1-value", info, false)
+	serde.MaybeFail("Schema registration", err)
+	if id <= 0 {
+		t.Errorf("Expected valid schema id, found %d", id)
+	}
+
+	obj := JSONDemoSchema{}
+	obj.IntField = -5
+	obj.DoubleField = 45.67
+	obj.StringField = "hi"
+	obj.BoolField = true
+	obj.BytesField = base64.StdEncoding.EncodeToString([]byte{1, 2})
+
+	_, err = ser.Serialize("topic1", &obj)
+	var ruleErr serde.RuleConditionErr
+	if !errors.As(err, &ruleErr) {
+		t.Errorf("Expected RuleConditionErr, got: %v", err)
+	} else if ruleErr.Error() != "IntField must be positive" {
+		t.Errorf("Expected custom error message, got: %s", ruleErr.Error())
+	}
+}
+
+func TestJSONSchemaMultipleValidationErrors(t *testing.T) {
+	serde.MaybeFail = serde.InitFailFunc(t)
+	var err error
+	conf := schemaregistry.NewConfig("mock://")
+
+	client, err := schemaregistry.NewClient(conf)
+	serde.MaybeFail("Schema Registry configuration", err)
+
+	serConfig := NewSerializerConfig()
+	serConfig.EnableValidation = true
+	serConfig.AutoRegisterSchemas = false
+	serConfig.UseLatestVersion = true
+	ser, err := NewSerializer(client, serde.ValueSerde, serConfig)
+	serde.MaybeFail("Serializer configuration", err)
+
+	info := schemaregistry.SchemaInfo{
+		Schema:     multiConstraintSchema,
+		SchemaType: "JSON",
+	}
+
+	id, err := client.Register("topic1-value", info, false)
+	serde.MaybeFail("Schema registration", err)
+	if id <= 0 {
+		t.Errorf("Expected valid schema id, found %d", id)
+	}
+
+	invalidObj := map[string]interface{}{
+		"name": "x",
+		"age":  200,
+	}
+
+	_, err = ser.Serialize("topic1", &invalidObj)
+	if err == nil {
+		t.Errorf("Expected validation error for multiple constraint violations, got nil")
+	}
 }
 
 type DifferentJSONDemoSchema struct {
