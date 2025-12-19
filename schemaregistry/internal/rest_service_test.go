@@ -19,10 +19,14 @@ package internal
 import (
 	"crypto/tls"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/confluentinc/confluent-kafka-go/v2/schemaregistry/rest"
 )
 
 // TestConfigureTLS tests the configureTLS function called while creating a new
@@ -329,5 +333,246 @@ func TestNoAuthProviderSetAuthenticationHeaders(t *testing.T) {
 
 	if err != nil {
 		t.Errorf("should work with no auth provider, got err %s", err)
+	}
+}
+
+func TestIsJSONContentType(t *testing.T) {
+	tests := []struct {
+		contentType string
+		expected    bool
+	}{
+		{"application/json", true},
+		{"application/json; charset=utf-8", true},
+		{"application/vnd.schemaregistry.v1+json", true},
+		{"application/vnd.schemaregistry+json", true},
+		{"text/html", false},
+		{"text/html; charset=utf-8", false},
+		{"text/plain", false},
+		{"", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.contentType, func(t *testing.T) {
+			result := isJSONContentType(tt.contentType)
+			if result != tt.expected {
+				t.Errorf("isJSONContentType(%q) = %v, expected %v", tt.contentType, result, tt.expected)
+			}
+		})
+	}
+}
+
+func TestCreateHTTPError(t *testing.T) {
+	tests := []struct {
+		name           string
+		statusCode     int
+		body           []byte
+		expectedCode   int
+		expectedSubstr string
+	}{
+		{
+			name:           "401 Unauthorized with HTML body",
+			statusCode:     401,
+			body:           []byte("<html><body>Unauthorized</body></html>"),
+			expectedCode:   401,
+			expectedSubstr: "Unauthorized",
+		},
+		{
+			name:           "403 Forbidden with empty body",
+			statusCode:     403,
+			body:           []byte(""),
+			expectedCode:   403,
+			expectedSubstr: "Forbidden",
+		},
+		{
+			name:           "500 Internal Server Error with long body",
+			statusCode:     500,
+			body:           []byte(strings.Repeat("x", 600)),
+			expectedCode:   500,
+			expectedSubstr: "...",
+		},
+		{
+			name:           "Unknown status code",
+			statusCode:     999,
+			body:           []byte("error"),
+			expectedCode:   999,
+			expectedSubstr: "Unknown error",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := createHTTPError(tt.statusCode, tt.body)
+			if err.Code != tt.expectedCode {
+				t.Errorf("createHTTPError() code = %d, expected %d", err.Code, tt.expectedCode)
+			}
+			if !strings.Contains(err.Message, tt.expectedSubstr) {
+				t.Errorf("createHTTPError() message = %q, expected to contain %q", err.Message, tt.expectedSubstr)
+			}
+		})
+	}
+}
+
+func TestHandleRequestWithHTMLErrorResponse(t *testing.T) {
+	// Create a test server that returns HTML for 401 Unauthorized
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusUnauthorized)
+		w.Write([]byte("<html><body><h1>401 Unauthorized</h1><p>Please login</p></body></html>"))
+	}))
+	defer server.Close()
+
+	config := &ClientConfig{
+		SchemaRegistryURL: server.URL,
+	}
+
+	rs, err := NewRestService(config)
+	if err != nil {
+		t.Fatalf("Failed to create RestService: %v", err)
+	}
+
+	var response interface{}
+	request := NewRequest("GET", "/subjects", nil)
+	err = rs.HandleRequest(request, &response)
+
+	if err == nil {
+		t.Fatal("Expected error, got nil")
+	}
+
+	restErr, ok := err.(*rest.Error)
+	if !ok {
+		t.Fatalf("Expected *rest.Error, got %T: %v", err, err)
+	}
+
+	if restErr.Code != 401 {
+		t.Errorf("Expected error code 401, got %d", restErr.Code)
+	}
+
+	if !strings.Contains(restErr.Message, "Unauthorized") {
+		t.Errorf("Expected error message to contain 'Unauthorized', got %q", restErr.Message)
+	}
+
+	// Verify the error message does NOT contain the JSON parsing error
+	if strings.Contains(restErr.Message, "invalid character") {
+		t.Errorf("Error message should not contain JSON parsing error, got %q", restErr.Message)
+	}
+}
+
+func TestHandleRequestWithJSONErrorResponse(t *testing.T) {
+	// Create a test server that returns proper JSON error
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		w.Write([]byte(`{"error_code": 40401, "message": "Subject not found"}`))
+	}))
+	defer server.Close()
+
+	config := &ClientConfig{
+		SchemaRegistryURL: server.URL,
+	}
+
+	rs, err := NewRestService(config)
+	if err != nil {
+		t.Fatalf("Failed to create RestService: %v", err)
+	}
+
+	var response interface{}
+	request := NewRequest("GET", "/subjects/test", nil)
+	err = rs.HandleRequest(request, &response)
+
+	if err == nil {
+		t.Fatal("Expected error, got nil")
+	}
+
+	restErr, ok := err.(*rest.Error)
+	if !ok {
+		t.Fatalf("Expected *rest.Error, got %T: %v", err, err)
+	}
+
+	if restErr.Code != 40401 {
+		t.Errorf("Expected error code 40401, got %d", restErr.Code)
+	}
+
+	if restErr.Message != "Subject not found" {
+		t.Errorf("Expected error message 'Subject not found', got %q", restErr.Message)
+	}
+}
+
+func TestHandleRequestWithInvalidJSONErrorResponse(t *testing.T) {
+	// Create a test server that returns invalid JSON with JSON content type
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		w.Write([]byte("This is not valid JSON"))
+	}))
+	defer server.Close()
+
+	config := &ClientConfig{
+		SchemaRegistryURL: server.URL,
+	}
+
+	rs, err := NewRestService(config)
+	if err != nil {
+		t.Fatalf("Failed to create RestService: %v", err)
+	}
+
+	var response interface{}
+	request := NewRequest("GET", "/subjects", nil)
+	err = rs.HandleRequest(request, &response)
+
+	if err == nil {
+		t.Fatal("Expected error, got nil")
+	}
+
+	restErr, ok := err.(*rest.Error)
+	if !ok {
+		t.Fatalf("Expected *rest.Error, got %T: %v", err, err)
+	}
+
+	if restErr.Code != 403 {
+		t.Errorf("Expected error code 403, got %d", restErr.Code)
+	}
+
+	if !strings.Contains(restErr.Message, "Forbidden") {
+		t.Errorf("Expected error message to contain 'Forbidden', got %q", restErr.Message)
+	}
+}
+
+func TestHandleRequestWithSchemaRegistryContentType(t *testing.T) {
+	// Create a test server that returns proper Schema Registry error with vnd content type
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.schemaregistry.v1+json")
+		w.WriteHeader(http.StatusConflict)
+		w.Write([]byte(`{"error_code": 409, "message": "Schema already exists"}`))
+	}))
+	defer server.Close()
+
+	config := &ClientConfig{
+		SchemaRegistryURL: server.URL,
+	}
+
+	rs, err := NewRestService(config)
+	if err != nil {
+		t.Fatalf("Failed to create RestService: %v", err)
+	}
+
+	var response interface{}
+	request := NewRequest("POST", "/subjects/test/versions", nil)
+	err = rs.HandleRequest(request, &response)
+
+	if err == nil {
+		t.Fatal("Expected error, got nil")
+	}
+
+	restErr, ok := err.(*rest.Error)
+	if !ok {
+		t.Fatalf("Expected *rest.Error, got %T: %v", err, err)
+	}
+
+	if restErr.Code != 409 {
+		t.Errorf("Expected error code 409, got %d", restErr.Code)
+	}
+
+	if restErr.Message != "Schema already exists" {
+		t.Errorf("Expected error message 'Schema already exists', got %q", restErr.Message)
 	}
 }

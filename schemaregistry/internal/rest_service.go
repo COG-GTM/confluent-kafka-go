@@ -455,12 +455,61 @@ func (rs *RestService) HandleRequest(request *API, response interface{}) error {
 		return nil
 	}
 
+	// Read the response body for error handling
+	body, err := ioutil.ReadAll(resp.Body)
+	if err != nil {
+		return &rest.Error{
+			Code:    resp.StatusCode,
+			Message: fmt.Sprintf("failed to read response body: %v", err),
+		}
+	}
+
+	// Check if the response is JSON by examining the Content-Type header
+	contentType := resp.Header.Get("Content-Type")
+	if !isJSONContentType(contentType) {
+		return createHTTPError(resp.StatusCode, body)
+	}
+
+	// Try to parse as Schema Registry error JSON
 	var failure rest.Error
-	if err = json.NewDecoder(resp.Body).Decode(&failure); err != nil {
-		return err
+	if err = json.Unmarshal(body, &failure); err != nil {
+		// JSON parsing failed, return a meaningful error with the status code
+		return createHTTPError(resp.StatusCode, body)
 	}
 
 	return &failure
+}
+
+// isJSONContentType checks if the content type indicates JSON content
+func isJSONContentType(contentType string) bool {
+	return strings.Contains(contentType, "application/json") ||
+		strings.Contains(contentType, "application/vnd.schemaregistry")
+}
+
+// createHTTPError creates a rest.Error from an HTTP status code and response body
+func createHTTPError(statusCode int, body []byte) *rest.Error {
+	message := http.StatusText(statusCode)
+	if message == "" {
+		message = "Unknown error"
+	}
+
+	// Include a truncated version of the body if it's not too long
+	bodyStr := string(body)
+	if len(bodyStr) > 0 {
+		// Truncate body if too long
+		const maxBodyLen = 500
+		if len(bodyStr) > maxBodyLen {
+			bodyStr = bodyStr[:maxBodyLen] + "..."
+		}
+		// Clean up the body string (remove newlines and extra spaces)
+		bodyStr = strings.Join(strings.Fields(bodyStr), " ")
+		message = fmt.Sprintf("%s: %s", message, bodyStr)
+	}
+
+	return &rest.Error{
+		Code:    statusCode,
+		Message: message,
+	}
 }
 
 // SetAuthenticationHeaders sets the authentication headers on the request
