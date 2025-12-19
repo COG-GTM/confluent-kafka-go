@@ -17,13 +17,19 @@
 package schemaregistry
 
 import (
+	"encoding/json"
 	"fmt"
 	"io/ioutil"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/confluentinc/confluent-kafka-go/v2/schemaregistry/rest"
 )
 
 var schemaTests = [][]string{
@@ -1223,6 +1229,677 @@ func TestDeleteAssociation(t *testing.T) {
 	maybeFail("GetAllVersions for keySubject", expect(err != nil, true))
 	_, err = client.GetAllVersions(valueSubject) // valueSubject should exist
 	maybeFail("GetAllVersions for valueSubject", err)
+}
+
+func createTestServer(statusCode int, responseBody interface{}) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.schemaregistry.v1+json")
+		w.WriteHeader(statusCode)
+		if responseBody != nil {
+			json.NewEncoder(w).Encode(responseBody)
+		}
+	}))
+}
+
+func TestClientHTTP400BadRequest(t *testing.T) {
+	errorResp := rest.Error{
+		Code:    400,
+		Message: "Bad Request: Invalid request format",
+	}
+	server := createTestServer(400, errorResp)
+	defer server.Close()
+
+	conf := NewConfig(server.URL)
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+
+	_, err = client.GetAllSubjects()
+	if err == nil {
+		t.Error("Expected error for 400 Bad Request, got nil")
+	}
+
+	restErr, ok := err.(*rest.Error)
+	if !ok {
+		t.Errorf("Expected rest.Error type, got %T", err)
+	} else if restErr.Code != 400 {
+		t.Errorf("Expected error code 400, got %d", restErr.Code)
+	}
+}
+
+func TestClientHTTP401Unauthorized(t *testing.T) {
+	errorResp := rest.Error{
+		Code:    401,
+		Message: "Unauthorized: Missing or invalid credentials",
+	}
+	server := createTestServer(401, errorResp)
+	defer server.Close()
+
+	conf := NewConfig(server.URL)
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+
+	_, err = client.GetAllSubjects()
+	if err == nil {
+		t.Error("Expected error for 401 Unauthorized, got nil")
+	}
+
+	restErr, ok := err.(*rest.Error)
+	if !ok {
+		t.Errorf("Expected rest.Error type, got %T", err)
+	} else if restErr.Code != 401 {
+		t.Errorf("Expected error code 401, got %d", restErr.Code)
+	}
+}
+
+func TestClientHTTP403Forbidden(t *testing.T) {
+	errorResp := rest.Error{
+		Code:    403,
+		Message: "Forbidden: Insufficient permissions",
+	}
+	server := createTestServer(403, errorResp)
+	defer server.Close()
+
+	conf := NewConfig(server.URL)
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+
+	_, err = client.GetAllSubjects()
+	if err == nil {
+		t.Error("Expected error for 403 Forbidden, got nil")
+	}
+
+	restErr, ok := err.(*rest.Error)
+	if !ok {
+		t.Errorf("Expected rest.Error type, got %T", err)
+	} else if restErr.Code != 403 {
+		t.Errorf("Expected error code 403, got %d", restErr.Code)
+	}
+}
+
+func TestClientHTTP404SubjectNotFound(t *testing.T) {
+	errorResp := rest.Error{
+		Code:    40401,
+		Message: "Subject not found",
+	}
+	server := createTestServer(404, errorResp)
+	defer server.Close()
+
+	conf := NewConfig(server.URL)
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+
+	_, err = client.GetLatestSchemaMetadata("nonexistent-subject")
+	if err == nil {
+		t.Error("Expected error for 404 Subject Not Found, got nil")
+	}
+
+	restErr, ok := err.(*rest.Error)
+	if !ok {
+		t.Errorf("Expected rest.Error type, got %T", err)
+	} else if restErr.Code != 40401 {
+		t.Errorf("Expected error code 40401, got %d", restErr.Code)
+	}
+}
+
+func TestClientHTTP404SchemaNotFound(t *testing.T) {
+	errorResp := rest.Error{
+		Code:    40403,
+		Message: "Schema not found",
+	}
+	server := createTestServer(404, errorResp)
+	defer server.Close()
+
+	conf := NewConfig(server.URL)
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+
+	_, err = client.GetBySubjectAndID("test-subject", 99999)
+	if err == nil {
+		t.Error("Expected error for 404 Schema Not Found, got nil")
+	}
+
+	restErr, ok := err.(*rest.Error)
+	if !ok {
+		t.Errorf("Expected rest.Error type, got %T", err)
+	} else if restErr.Code != 40403 {
+		t.Errorf("Expected error code 40403, got %d", restErr.Code)
+	}
+}
+
+func TestClientHTTP409Conflict(t *testing.T) {
+	errorResp := rest.Error{
+		Code:    409,
+		Message: "Conflict: Schema registration conflict",
+	}
+	server := createTestServer(409, errorResp)
+	defer server.Close()
+
+	conf := NewConfig(server.URL)
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+
+	_, err = client.Register("test-subject", SchemaInfo{Schema: `{"type":"string"}`}, false)
+	if err == nil {
+		t.Error("Expected error for 409 Conflict, got nil")
+	}
+
+	restErr, ok := err.(*rest.Error)
+	if !ok {
+		t.Errorf("Expected rest.Error type, got %T", err)
+	} else if restErr.Code != 409 {
+		t.Errorf("Expected error code 409, got %d", restErr.Code)
+	}
+}
+
+func TestClientHTTP422InvalidSchema(t *testing.T) {
+	errorResp := rest.Error{
+		Code:    42201,
+		Message: "Invalid Avro schema",
+	}
+	server := createTestServer(422, errorResp)
+	defer server.Close()
+
+	conf := NewConfig(server.URL)
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+
+	_, err = client.Register("test-subject", SchemaInfo{Schema: "invalid schema"}, false)
+	if err == nil {
+		t.Error("Expected error for 422 Invalid Schema, got nil")
+	}
+
+	restErr, ok := err.(*rest.Error)
+	if !ok {
+		t.Errorf("Expected rest.Error type, got %T", err)
+	} else if restErr.Code != 42201 {
+		t.Errorf("Expected error code 42201, got %d", restErr.Code)
+	}
+}
+
+func TestClientHTTP500InternalServerError(t *testing.T) {
+	errorResp := rest.Error{
+		Code:    50001,
+		Message: "Error in the backend data store",
+	}
+	server := createTestServer(500, errorResp)
+	defer server.Close()
+
+	conf := NewConfig(server.URL)
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+
+	_, err = client.GetAllSubjects()
+	if err == nil {
+		t.Error("Expected error for 500 Internal Server Error, got nil")
+	}
+
+	restErr, ok := err.(*rest.Error)
+	if !ok {
+		t.Errorf("Expected rest.Error type, got %T", err)
+	} else if restErr.Code != 50001 {
+		t.Errorf("Expected error code 50001, got %d", restErr.Code)
+	}
+}
+
+func TestClientHTTP502BadGateway(t *testing.T) {
+	errorResp := rest.Error{
+		Code:    502,
+		Message: "Bad Gateway",
+	}
+	server := createTestServer(502, errorResp)
+	defer server.Close()
+
+	conf := NewConfig(server.URL)
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+
+	_, err = client.GetAllSubjects()
+	if err == nil {
+		t.Error("Expected error for 502 Bad Gateway, got nil")
+	}
+
+	restErr, ok := err.(*rest.Error)
+	if !ok {
+		t.Errorf("Expected rest.Error type, got %T", err)
+	} else if restErr.Code != 502 {
+		t.Errorf("Expected error code 502, got %d", restErr.Code)
+	}
+}
+
+func TestClientHTTP503ServiceUnavailable(t *testing.T) {
+	errorResp := rest.Error{
+		Code:    503,
+		Message: "Service Unavailable",
+	}
+	server := createTestServer(503, errorResp)
+	defer server.Close()
+
+	conf := NewConfig(server.URL)
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+
+	_, err = client.GetAllSubjects()
+	if err == nil {
+		t.Error("Expected error for 503 Service Unavailable, got nil")
+	}
+
+	restErr, ok := err.(*rest.Error)
+	if !ok {
+		t.Errorf("Expected rest.Error type, got %T", err)
+	} else if restErr.Code != 503 {
+		t.Errorf("Expected error code 503, got %d", restErr.Code)
+	}
+}
+
+func TestClientRetryOnTransientFailure(t *testing.T) {
+	var requestCount int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		count := atomic.AddInt32(&requestCount, 1)
+		if count < 3 {
+			w.Header().Set("Content-Type", "application/vnd.schemaregistry.v1+json")
+			w.WriteHeader(503)
+			json.NewEncoder(w).Encode(rest.Error{Code: 503, Message: "Service Unavailable"})
+			return
+		}
+		w.Header().Set("Content-Type", "application/vnd.schemaregistry.v1+json")
+		w.WriteHeader(200)
+		json.NewEncoder(w).Encode([]string{"subject1", "subject2"})
+	}))
+	defer server.Close()
+
+	conf := NewConfig(server.URL)
+	conf.MaxRetries = 3
+	conf.RetriesWaitMs = 10
+	conf.RetriesMaxWaitMs = 100
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+
+	subjects, err := client.GetAllSubjects()
+	if err != nil {
+		t.Errorf("Expected success after retries, got error: %v", err)
+	}
+
+	if len(subjects) != 2 {
+		t.Errorf("Expected 2 subjects, got %d", len(subjects))
+	}
+
+	if atomic.LoadInt32(&requestCount) < 3 {
+		t.Errorf("Expected at least 3 requests (2 failures + 1 success), got %d", requestCount)
+	}
+}
+
+func TestClientSchemaCompatibilityCheckFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.schemaregistry.v1+json")
+		w.WriteHeader(200)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"is_compatible": false,
+		})
+	}))
+	defer server.Close()
+
+	conf := NewConfig(server.URL)
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+
+	compatible, err := client.TestCompatibility("test-subject", 1, SchemaInfo{Schema: `{"type":"string"}`})
+	if err != nil {
+		t.Errorf("Expected successful response for compatibility check, got error: %v", err)
+	}
+
+	if compatible {
+		t.Error("Expected is_compatible to be false")
+	}
+}
+
+func TestClientSchemaCompatibilityCheckSuccess(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.schemaregistry.v1+json")
+		w.WriteHeader(200)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"is_compatible": true,
+		})
+	}))
+	defer server.Close()
+
+	conf := NewConfig(server.URL)
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+
+	compatible, err := client.TestCompatibility("test-subject", 1, SchemaInfo{Schema: `{"type":"string"}`})
+	if err != nil {
+		t.Errorf("Expected successful response for compatibility check, got error: %v", err)
+	}
+
+	if !compatible {
+		t.Error("Expected is_compatible to be true")
+	}
+}
+
+func TestMockClientSubjectNotFound(t *testing.T) {
+	conf := NewConfig("mock://")
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create mock client: %v", err)
+	}
+
+	_, err = client.GetLatestSchemaMetadata("nonexistent-subject")
+	if err == nil {
+		t.Error("Expected error for nonexistent subject, got nil")
+	}
+
+	if !strings.Contains(strings.ToLower(err.Error()), "not found") {
+		t.Errorf("Expected 'not found' in error message, got: %v", err)
+	}
+}
+
+func TestMockClientSchemaNotFound(t *testing.T) {
+	conf := NewConfig("mock://")
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create mock client: %v", err)
+	}
+
+	_, err = client.GetBySubjectAndID("test-subject", 99999)
+	if err == nil {
+		t.Error("Expected error for nonexistent schema, got nil")
+	}
+
+	if !strings.Contains(strings.ToLower(err.Error()), "not found") {
+		t.Errorf("Expected 'not found' in error message, got: %v", err)
+	}
+}
+
+func TestMockClientVersionNotFound(t *testing.T) {
+	conf := NewConfig("mock://")
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create mock client: %v", err)
+	}
+
+	_, err = client.GetSchemaMetadata("test-subject", 999)
+	if err == nil {
+		t.Error("Expected error for nonexistent version, got nil")
+	}
+
+	if !strings.Contains(strings.ToLower(err.Error()), "not found") {
+		t.Errorf("Expected 'not found' in error message, got: %v", err)
+	}
+}
+
+func TestMockClientGetIDNotFound(t *testing.T) {
+	conf := NewConfig("mock://")
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create mock client: %v", err)
+	}
+
+	_, err = client.GetID("nonexistent-subject", SchemaInfo{Schema: `{"type":"string"}`}, false)
+	if err == nil {
+		t.Error("Expected error for nonexistent schema ID, got nil")
+	}
+
+	if !strings.Contains(strings.ToLower(err.Error()), "not found") {
+		t.Errorf("Expected 'not found' in error message, got: %v", err)
+	}
+}
+
+func TestMockClientGetVersionNotFound(t *testing.T) {
+	conf := NewConfig("mock://")
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create mock client: %v", err)
+	}
+
+	_, err = client.GetVersion("nonexistent-subject", SchemaInfo{Schema: `{"type":"string"}`}, false)
+	if err == nil {
+		t.Error("Expected error for nonexistent version, got nil")
+	}
+
+	if !strings.Contains(strings.ToLower(err.Error()), "not found") {
+		t.Errorf("Expected 'not found' in error message, got: %v", err)
+	}
+}
+
+func TestMockClientGetAllVersionsNotFound(t *testing.T) {
+	conf := NewConfig("mock://")
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create mock client: %v", err)
+	}
+
+	_, err = client.GetAllVersions("nonexistent-subject")
+	if err == nil {
+		t.Error("Expected error for nonexistent subject versions, got nil")
+	}
+
+	if !strings.Contains(strings.ToLower(err.Error()), "not found") {
+		t.Errorf("Expected 'not found' in error message, got: %v", err)
+	}
+}
+
+func TestMockClientGetByGUIDNotFound(t *testing.T) {
+	conf := NewConfig("mock://")
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create mock client: %v", err)
+	}
+
+	_, err = client.GetByGUID("nonexistent-guid")
+	if err == nil {
+		t.Error("Expected error for nonexistent GUID, got nil")
+	}
+
+	if !strings.Contains(strings.ToLower(err.Error()), "not found") {
+		t.Errorf("Expected 'not found' in error message, got: %v", err)
+	}
+}
+
+func TestMockClientGetSubjectsAndVersionsByIDNotFound(t *testing.T) {
+	conf := NewConfig("mock://")
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create mock client: %v", err)
+	}
+
+	_, err = client.GetSubjectsAndVersionsByID(99999)
+	if err == nil {
+		t.Error("Expected error for nonexistent schema ID, got nil")
+	}
+
+	if !strings.Contains(strings.ToLower(err.Error()), "not found") {
+		t.Errorf("Expected 'not found' in error message, got: %v", err)
+	}
+}
+
+func TestMockClientGetLatestWithMetadataNotFound(t *testing.T) {
+	conf := NewConfig("mock://")
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create mock client: %v", err)
+	}
+
+	_, err = client.GetLatestWithMetadata("nonexistent-subject", map[string]string{"key": "value"}, false)
+	if err == nil {
+		t.Error("Expected error for nonexistent subject with metadata, got nil")
+	}
+
+	if !strings.Contains(strings.ToLower(err.Error()), "not found") {
+		t.Errorf("Expected 'not found' in error message, got: %v", err)
+	}
+}
+
+func TestMockClientRegisterAndRetrieve(t *testing.T) {
+	conf := NewConfig("mock://")
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create mock client: %v", err)
+	}
+
+	schema := SchemaInfo{Schema: `{"type":"string"}`}
+	subject := "test-register-retrieve"
+
+	id, err := client.Register(subject, schema, false)
+	if err != nil {
+		t.Fatalf("Failed to register schema: %v", err)
+	}
+
+	if id <= 0 {
+		t.Errorf("Expected positive schema ID, got %d", id)
+	}
+
+	retrievedSchema, err := client.GetBySubjectAndID(subject, id)
+	if err != nil {
+		t.Fatalf("Failed to retrieve schema: %v", err)
+	}
+
+	if retrievedSchema.Schema != schema.Schema {
+		t.Errorf("Expected schema %s, got %s", schema.Schema, retrievedSchema.Schema)
+	}
+}
+
+func TestMockClientDeleteSubjectReturnsEmptyForNonexistent(t *testing.T) {
+	conf := NewConfig("mock://")
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create mock client: %v", err)
+	}
+
+	deleted, err := client.DeleteSubject("nonexistent-subject", false)
+	if err != nil {
+		t.Errorf("Expected no error for deleting nonexistent subject, got: %v", err)
+	}
+
+	if len(deleted) != 0 {
+		t.Errorf("Expected empty deleted versions for nonexistent subject, got: %v", deleted)
+	}
+}
+
+func TestMockClientCompatibilityNotFound(t *testing.T) {
+	conf := NewConfig("mock://")
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create mock client: %v", err)
+	}
+
+	_, err = client.GetCompatibility("nonexistent-subject")
+	if err == nil {
+		t.Error("Expected error for getting compatibility of nonexistent subject, got nil")
+	}
+}
+
+func TestClientMultipleURLFailover(t *testing.T) {
+	var server1Count, server2Count int32
+
+	server1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&server1Count, 1)
+		w.Header().Set("Content-Type", "application/vnd.schemaregistry.v1+json")
+		w.WriteHeader(503)
+		json.NewEncoder(w).Encode(rest.Error{Code: 503, Message: "Service Unavailable"})
+	}))
+	defer server1.Close()
+
+	server2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&server2Count, 1)
+		w.Header().Set("Content-Type", "application/vnd.schemaregistry.v1+json")
+		w.WriteHeader(200)
+		json.NewEncoder(w).Encode([]string{"subject1"})
+	}))
+	defer server2.Close()
+
+	conf := NewConfig(server1.URL + "," + server2.URL)
+	conf.MaxRetries = 2
+	conf.RetriesWaitMs = 10
+	conf.RetriesMaxWaitMs = 100
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create client: %v", err)
+	}
+
+	subjects, err := client.GetAllSubjects()
+	if err != nil {
+		t.Errorf("Expected success with failover, got error: %v", err)
+	}
+
+	if len(subjects) != 1 || subjects[0] != "subject1" {
+		t.Errorf("Expected [subject1], got %v", subjects)
+	}
+
+	if atomic.LoadInt32(&server1Count) == 0 {
+		t.Error("Expected server1 to be called at least once")
+	}
+	if atomic.LoadInt32(&server2Count) == 0 {
+		t.Error("Expected server2 to be called after server1 failure")
+	}
+}
+
+func TestClientInvalidSchemaRegistryURL(t *testing.T) {
+	conf := NewConfig("://invalid-url")
+	_, err := NewClient(conf)
+	if err == nil {
+		t.Error("Expected error for invalid URL, got nil")
+	}
+}
+
+func TestMockClientClearCaches(t *testing.T) {
+	conf := NewConfig("mock://")
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create mock client: %v", err)
+	}
+
+	schema := SchemaInfo{Schema: `{"type":"string"}`}
+	subject := "test-clear-caches"
+
+	_, err = client.Register(subject, schema, false)
+	if err != nil {
+		t.Fatalf("Failed to register schema: %v", err)
+	}
+
+	err = client.ClearCaches()
+	if err != nil {
+		t.Errorf("Failed to clear caches: %v", err)
+	}
+}
+
+func TestMockClientClose(t *testing.T) {
+	conf := NewConfig("mock://")
+	client, err := NewClient(conf)
+	if err != nil {
+		t.Fatalf("Failed to create mock client: %v", err)
+	}
+
+	err = client.Close()
+	if err != nil {
+		t.Errorf("Failed to close client: %v", err)
+	}
 }
 
 func init() {
