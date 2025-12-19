@@ -768,3 +768,673 @@ func testConsumerWaitAssignment(c *Consumer, t *testing.T) {
 		}
 	}
 }
+
+// TestConsumerErrorCodes tests that various error codes are properly defined
+// and can be used for error checking in consumer operations.
+func TestConsumerErrorCodes(t *testing.T) {
+	testCases := []struct {
+		name     string
+		code     ErrorCode
+		expected string
+	}{
+		{"ErrKeyDeserialization", ErrKeyDeserialization, "Local: Key deserialization error"},
+		{"ErrValueDeserialization", ErrValueDeserialization, "Local: Value deserialization error"},
+		{"ErrNoOffset", ErrNoOffset, "Local: No offset stored"},
+		{"ErrOffsetOutOfRange", ErrOffsetOutOfRange, "Broker: Offset out of range"},
+		{"ErrRebalanceInProgress", ErrRebalanceInProgress, "Broker: Group rebalance in progress"},
+		{"ErrAssignmentLost", ErrAssignmentLost, "Local: Group partition assignment lost"},
+		{"ErrAuthentication", ErrAuthentication, "Local: Authentication failure"},
+		{"ErrGroupAuthorizationFailed", ErrGroupAuthorizationFailed, "Broker: Group authorization failed"},
+		{"ErrUnknownTopic", ErrUnknownTopic, "Local: Unknown topic"},
+		{"ErrUnknownPartition", ErrUnknownPartition, "Local: Unknown partition"},
+		{"ErrMaxPollExceeded", ErrMaxPollExceeded, "Local: Maximum application poll interval (max.poll.interval.ms) exceeded"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.code.String() != tc.expected {
+				t.Errorf("Expected %s.String() to be %q, got %q",
+					tc.name, tc.expected, tc.code.String())
+			}
+		})
+	}
+}
+
+// TestConsumerDeserializationErrors tests error handling for deserialization errors.
+func TestConsumerDeserializationErrors(t *testing.T) {
+	c, err := NewConsumer(&ConfigMap{
+		"group.id":          "test-deserialization-errors",
+		"socket.timeout.ms": 10,
+		"session.timeout.ms": 10,
+	})
+	if err != nil {
+		t.Fatalf("Failed to create consumer: %s", err)
+	}
+	defer c.Close()
+
+	topic := "test-topic"
+
+	t.Run("KeyDeserializationError", func(t *testing.T) {
+		err := NewError(ErrKeyDeserialization, "failed to deserialize key", false)
+		if err.Code() != ErrKeyDeserialization {
+			t.Errorf("Expected error code %v, got %v", ErrKeyDeserialization, err.Code())
+		}
+		if err.IsFatal() {
+			t.Error("Key deserialization error should not be fatal")
+		}
+
+		msg := &Message{
+			TopicPartition: TopicPartition{
+				Topic:     &topic,
+				Partition: 0,
+				Offset:    100,
+				Error:     err,
+			},
+			Key:   []byte("invalid-key"),
+			Value: []byte("test-value"),
+		}
+
+		if msg.TopicPartition.Error == nil {
+			t.Error("Expected message to have deserialization error")
+		}
+		if msg.TopicPartition.Error.(Error).Code() != ErrKeyDeserialization {
+			t.Errorf("Expected ErrKeyDeserialization, got %v",
+				msg.TopicPartition.Error.(Error).Code())
+		}
+	})
+
+	t.Run("ValueDeserializationError", func(t *testing.T) {
+		err := NewError(ErrValueDeserialization, "failed to deserialize value", false)
+		if err.Code() != ErrValueDeserialization {
+			t.Errorf("Expected error code %v, got %v", ErrValueDeserialization, err.Code())
+		}
+		if err.IsFatal() {
+			t.Error("Value deserialization error should not be fatal")
+		}
+
+		msg := &Message{
+			TopicPartition: TopicPartition{
+				Topic:     &topic,
+				Partition: 0,
+				Offset:    100,
+				Error:     err,
+			},
+			Key:   []byte("test-key"),
+			Value: []byte("invalid-value"),
+		}
+
+		if msg.TopicPartition.Error == nil {
+			t.Error("Expected message to have deserialization error")
+		}
+		if msg.TopicPartition.Error.(Error).Code() != ErrValueDeserialization {
+			t.Errorf("Expected ErrValueDeserialization, got %v",
+				msg.TopicPartition.Error.(Error).Code())
+		}
+	})
+}
+
+// TestConsumerOffsetErrors tests error handling for offset-related errors.
+func TestConsumerOffsetErrors(t *testing.T) {
+	c, err := NewConsumer(&ConfigMap{
+		"group.id":                 "test-offset-errors",
+		"socket.timeout.ms":        10,
+		"session.timeout.ms":       10,
+		"enable.auto.offset.store": false,
+	})
+	if err != nil {
+		t.Fatalf("Failed to create consumer: %s", err)
+	}
+	defer c.Close()
+
+	topic := "test-topic"
+
+	t.Run("NoOffsetError", func(t *testing.T) {
+		err := NewError(ErrNoOffset, "no offset stored", false)
+		if err.Code() != ErrNoOffset {
+			t.Errorf("Expected error code %v, got %v", ErrNoOffset, err.Code())
+		}
+
+		_, commitErr := c.Commit()
+		if commitErr != nil {
+			kafkaErr, ok := commitErr.(Error)
+			if ok && kafkaErr.Code() == ErrNoOffset {
+				t.Logf("Got expected ErrNoOffset on commit without assignment: %v", kafkaErr)
+			}
+		}
+	})
+
+	t.Run("OffsetOutOfRangeError", func(t *testing.T) {
+		err := NewError(ErrOffsetOutOfRange, "offset out of range", false)
+		if err.Code() != ErrOffsetOutOfRange {
+			t.Errorf("Expected error code %v, got %v", ErrOffsetOutOfRange, err.Code())
+		}
+
+		tp := TopicPartition{
+			Topic:     &topic,
+			Partition: 0,
+			Offset:    999999999,
+			Error:     err,
+		}
+
+		if tp.Error == nil {
+			t.Error("Expected TopicPartition to have error")
+		}
+		if tp.Error.(Error).Code() != ErrOffsetOutOfRange {
+			t.Errorf("Expected ErrOffsetOutOfRange, got %v", tp.Error.(Error).Code())
+		}
+	})
+
+	t.Run("StoreOffsetsWithInvalidPartition", func(t *testing.T) {
+		_, err := c.StoreOffsets([]TopicPartition{
+			{Topic: &topic, Partition: 999, Offset: 100},
+		})
+		if err != nil {
+			kafkaErr, ok := err.(Error)
+			if ok {
+				t.Logf("StoreOffsets with invalid partition returned: %v (code: %v)",
+					kafkaErr, kafkaErr.Code())
+			}
+		}
+	})
+}
+
+// TestConsumerRebalanceErrors tests error handling for rebalance-related errors.
+func TestConsumerRebalanceErrors(t *testing.T) {
+	c, err := NewConsumer(&ConfigMap{
+		"group.id":                        "test-rebalance-errors",
+		"socket.timeout.ms":               10,
+		"session.timeout.ms":              10,
+		"go.application.rebalance.enable": true,
+	})
+	if err != nil {
+		t.Fatalf("Failed to create consumer: %s", err)
+	}
+	defer c.Close()
+
+	t.Run("RebalanceInProgressError", func(t *testing.T) {
+		err := NewError(ErrRebalanceInProgress, "group rebalance in progress", false)
+		if err.Code() != ErrRebalanceInProgress {
+			t.Errorf("Expected error code %v, got %v", ErrRebalanceInProgress, err.Code())
+		}
+		if err.IsFatal() {
+			t.Error("Rebalance in progress error should not be fatal")
+		}
+		t.Logf("RebalanceInProgress error string: %s", err.String())
+	})
+
+	t.Run("AssignmentLostError", func(t *testing.T) {
+		err := NewError(ErrAssignmentLost, "partition assignment lost", false)
+		if err.Code() != ErrAssignmentLost {
+			t.Errorf("Expected error code %v, got %v", ErrAssignmentLost, err.Code())
+		}
+		if err.IsFatal() {
+			t.Error("Assignment lost error should not be fatal")
+		}
+		t.Logf("AssignmentLost error string: %s", err.String())
+
+		lost := c.AssignmentLost()
+		t.Logf("AssignmentLost() returned: %v (expected false without active rebalance)", lost)
+	})
+
+	t.Run("RebalanceCallbackWithError", func(t *testing.T) {
+		var rebalanceErr error
+		rebalanceCb := func(consumer *Consumer, ev Event) error {
+			switch e := ev.(type) {
+			case AssignedPartitions:
+				t.Logf("AssignedPartitions event: %v", e.Partitions)
+				return consumer.Assign(e.Partitions)
+			case RevokedPartitions:
+				t.Logf("RevokedPartitions event: %v", e.Partitions)
+				if consumer.AssignmentLost() {
+					rebalanceErr = NewError(ErrAssignmentLost, "assignment lost during revoke", false)
+				}
+				return nil
+			}
+			return nil
+		}
+
+		err := c.Subscribe("test-rebalance-topic", rebalanceCb)
+		if err != nil {
+			t.Logf("Subscribe returned: %v", err)
+		}
+
+		if rebalanceErr != nil {
+			t.Logf("Rebalance callback captured error: %v", rebalanceErr)
+		}
+	})
+}
+
+// TestConsumerAuthenticationErrors tests error handling for authentication failures.
+func TestConsumerAuthenticationErrors(t *testing.T) {
+	t.Run("AuthenticationError", func(t *testing.T) {
+		err := NewError(ErrAuthentication, "authentication failed", false)
+		if err.Code() != ErrAuthentication {
+			t.Errorf("Expected error code %v, got %v", ErrAuthentication, err.Code())
+		}
+		if err.IsFatal() {
+			t.Error("Authentication error should not be fatal by default")
+		}
+		t.Logf("Authentication error string: %s", err.String())
+	})
+
+	t.Run("FatalAuthenticationError", func(t *testing.T) {
+		err := NewError(ErrAuthentication, "fatal authentication failure", true)
+		if err.Code() != ErrAuthentication {
+			t.Errorf("Expected error code %v, got %v", ErrAuthentication, err.Code())
+		}
+		if !err.IsFatal() {
+			t.Error("Fatal authentication error should be marked as fatal")
+		}
+		if !strings.Contains(err.String(), "Fatal error") {
+			t.Errorf("Fatal error string should contain 'Fatal error', got: %s", err.String())
+		}
+	})
+
+	t.Run("GroupAuthorizationFailedError", func(t *testing.T) {
+		err := NewError(ErrGroupAuthorizationFailed, "group authorization failed", false)
+		if err.Code() != ErrGroupAuthorizationFailed {
+			t.Errorf("Expected error code %v, got %v", ErrGroupAuthorizationFailed, err.Code())
+		}
+		t.Logf("GroupAuthorizationFailed error string: %s", err.String())
+	})
+
+	t.Run("ConsumerWithInvalidSASL", func(t *testing.T) {
+		_, err := NewConsumer(&ConfigMap{
+			"group.id":           "test-auth-errors",
+			"bootstrap.servers":  "localhost:9092",
+			"security.protocol":  "SASL_PLAINTEXT",
+			"sasl.mechanisms":    "PLAIN",
+			"sasl.username":      "invalid-user",
+			"sasl.password":      "invalid-password",
+			"socket.timeout.ms":  10,
+			"session.timeout.ms": 10,
+		})
+		if err != nil {
+			t.Logf("Consumer creation with invalid SASL config: %v", err)
+		} else {
+			t.Log("Consumer created successfully (auth errors occur at connection time)")
+		}
+	})
+}
+
+// TestConsumerUnknownTopicPartitionErrors tests error handling for unknown topic/partition errors.
+func TestConsumerUnknownTopicPartitionErrors(t *testing.T) {
+	c, err := NewConsumer(&ConfigMap{
+		"group.id":          "test-unknown-errors",
+		"socket.timeout.ms": 10,
+		"session.timeout.ms": 10,
+	})
+	if err != nil {
+		t.Fatalf("Failed to create consumer: %s", err)
+	}
+	defer c.Close()
+
+	t.Run("UnknownTopicError", func(t *testing.T) {
+		err := NewError(ErrUnknownTopic, "unknown topic", false)
+		if err.Code() != ErrUnknownTopic {
+			t.Errorf("Expected error code %v, got %v", ErrUnknownTopic, err.Code())
+		}
+		t.Logf("UnknownTopic error string: %s", err.String())
+	})
+
+	t.Run("UnknownPartitionError", func(t *testing.T) {
+		err := NewError(ErrUnknownPartition, "unknown partition", false)
+		if err.Code() != ErrUnknownPartition {
+			t.Errorf("Expected error code %v, got %v", ErrUnknownPartition, err.Code())
+		}
+		t.Logf("UnknownPartition error string: %s", err.String())
+	})
+
+	t.Run("StoreOffsetsUnknownPartition", func(t *testing.T) {
+		topic := "nonexistent-topic"
+		stored, err := c.StoreOffsets([]TopicPartition{
+			{Topic: &topic, Partition: 0, Offset: 1},
+		})
+		if err != nil {
+			kafkaErr, ok := err.(Error)
+			if ok && kafkaErr.Code() == ErrUnknownPartition {
+				t.Logf("Got expected ErrUnknownPartition: %v", kafkaErr)
+			} else {
+				t.Logf("StoreOffsets returned error: %v", err)
+			}
+		}
+		if len(stored) > 0 && stored[0].Error != nil {
+			if stored[0].Error.(Error).Code() == ErrUnknownPartition {
+				t.Logf("TopicPartition has expected ErrUnknownPartition error")
+			}
+		}
+	})
+
+	t.Run("StoreMessageUnknownPartition", func(t *testing.T) {
+		topic := "nonexistent-topic"
+		msg := &Message{
+			TopicPartition: TopicPartition{
+				Topic:     &topic,
+				Partition: 0,
+				Offset:    1,
+			},
+		}
+		stored, err := c.StoreMessage(msg)
+		if err != nil {
+			kafkaErr, ok := err.(Error)
+			if ok && kafkaErr.Code() == ErrUnknownPartition {
+				t.Logf("Got expected ErrUnknownPartition: %v", kafkaErr)
+			} else {
+				t.Logf("StoreMessage returned error: %v", err)
+			}
+		}
+		if len(stored) > 0 && stored[0].Error != nil {
+			if stored[0].Error.(Error).Code() == ErrUnknownPartition {
+				t.Logf("TopicPartition has expected ErrUnknownPartition error")
+			}
+		}
+	})
+
+	t.Run("SeekUnknownPartition", func(t *testing.T) {
+		topic := "nonexistent-topic"
+		err := c.Seek(TopicPartition{
+			Topic:     &topic,
+			Partition: 999,
+			Offset:    0,
+		}, 100)
+		if err != nil {
+			t.Logf("Seek to unknown partition returned: %v", err)
+		}
+	})
+
+	t.Run("AssignAndSeekPartitions", func(t *testing.T) {
+		topic := "test-seek-topic"
+		err := c.Assign([]TopicPartition{
+			{Topic: &topic, Partition: 0},
+		})
+		if err != nil {
+			t.Logf("Assign returned: %v", err)
+		}
+
+		seeked, err := c.SeekPartitions([]TopicPartition{
+			{Topic: &topic, Partition: 0, Offset: OffsetBeginning},
+		})
+		if err != nil {
+			t.Logf("SeekPartitions returned error: %v", err)
+		}
+		for _, tp := range seeked {
+			if tp.Error != nil {
+				t.Logf("SeekPartitions TopicPartition error: %v", tp.Error)
+			}
+		}
+	})
+}
+
+// TestConsumerMaxPollExceededError tests error handling for max poll interval exceeded.
+func TestConsumerMaxPollExceededError(t *testing.T) {
+	t.Run("MaxPollExceededErrorCode", func(t *testing.T) {
+		err := NewError(ErrMaxPollExceeded, "max poll interval exceeded", false)
+		if err.Code() != ErrMaxPollExceeded {
+			t.Errorf("Expected error code %v, got %v", ErrMaxPollExceeded, err.Code())
+		}
+		if err.IsFatal() {
+			t.Error("MaxPollExceeded error should not be fatal")
+		}
+		t.Logf("MaxPollExceeded error string: %s", err.String())
+	})
+
+	t.Run("MaxPollExceededErrorProperties", func(t *testing.T) {
+		err := NewError(ErrMaxPollExceeded, "application poll interval exceeded", false)
+
+		if err.IsTimeout() {
+			t.Error("MaxPollExceeded should not be classified as a timeout error")
+		}
+
+		if err.IsRetriable() {
+			t.Error("MaxPollExceeded should not be retriable by default")
+		}
+
+		if err.TxnRequiresAbort() {
+			t.Error("MaxPollExceeded should not require transaction abort")
+		}
+	})
+
+	t.Run("ConsumerWithShortMaxPollInterval", func(t *testing.T) {
+		c, err := NewConsumer(&ConfigMap{
+			"group.id":             "test-max-poll",
+			"socket.timeout.ms":    10,
+			"session.timeout.ms":   10,
+			"max.poll.interval.ms": 1000,
+		})
+		if err != nil {
+			t.Fatalf("Failed to create consumer: %s", err)
+		}
+		defer c.Close()
+
+		t.Logf("Consumer created with max.poll.interval.ms=1000")
+	})
+}
+
+// TestConsumerErrorMessageHandling tests how errors are handled in message context.
+func TestConsumerErrorMessageHandling(t *testing.T) {
+	c, err := NewConsumer(&ConfigMap{
+		"group.id":          "test-error-message-handling",
+		"socket.timeout.ms": 10,
+		"session.timeout.ms": 10,
+	})
+	if err != nil {
+		t.Fatalf("Failed to create consumer: %s", err)
+	}
+	defer c.Close()
+
+	topic := "test-topic"
+
+	t.Run("MessageWithError", func(t *testing.T) {
+		testErr := NewError(ErrOffsetOutOfRange, "test offset error", false)
+		msg := &Message{
+			TopicPartition: TopicPartition{
+				Topic:     &topic,
+				Partition: 0,
+				Offset:    100,
+				Error:     testErr,
+			},
+			Value: []byte("test-value"),
+		}
+
+		if msg.TopicPartition.Error == nil {
+			t.Error("Expected message to have error set")
+		}
+
+		kafkaErr, ok := msg.TopicPartition.Error.(Error)
+		if !ok {
+			t.Error("Expected error to be of type Error")
+		}
+
+		if kafkaErr.Code() != ErrOffsetOutOfRange {
+			t.Errorf("Expected ErrOffsetOutOfRange, got %v", kafkaErr.Code())
+		}
+	})
+
+	t.Run("CommitMessageWithError", func(t *testing.T) {
+		testErr := NewError(ErrKeyDeserialization, "deserialization failed", false)
+		msg := &Message{
+			TopicPartition: TopicPartition{
+				Topic:     &topic,
+				Partition: 0,
+				Offset:    100,
+				Error:     testErr,
+			},
+		}
+
+		_, err := c.CommitMessage(msg)
+		if err == nil {
+			t.Error("Expected CommitMessage to fail for message with error")
+		} else {
+			kafkaErr, ok := err.(Error)
+			if ok && kafkaErr.Code() == ErrInvalidArg {
+				t.Logf("Got expected ErrInvalidArg when committing errored message: %v", kafkaErr)
+			} else {
+				t.Logf("CommitMessage returned: %v", err)
+			}
+		}
+	})
+
+	t.Run("StoreMessageWithError", func(t *testing.T) {
+		testErr := NewError(ErrValueDeserialization, "deserialization failed", false)
+		msg := &Message{
+			TopicPartition: TopicPartition{
+				Topic:     &topic,
+				Partition: 0,
+				Offset:    100,
+				Error:     testErr,
+			},
+		}
+
+		_, err := c.StoreMessage(msg)
+		if err == nil {
+			t.Error("Expected StoreMessage to fail for message with error")
+		} else {
+			kafkaErr, ok := err.(Error)
+			if ok && kafkaErr.Code() == ErrInvalidArg {
+				t.Logf("Got expected ErrInvalidArg when storing errored message: %v", kafkaErr)
+			} else {
+				t.Logf("StoreMessage returned: %v", err)
+			}
+		}
+	})
+
+	t.Run("StoreMessageWithNegativeOffset", func(t *testing.T) {
+		msg := &Message{
+			TopicPartition: TopicPartition{
+				Topic:     &topic,
+				Partition: 0,
+				Offset:    -1,
+			},
+		}
+
+		_, err := c.StoreMessage(msg)
+		if err == nil {
+			t.Error("Expected StoreMessage to fail for message with negative offset")
+		} else {
+			kafkaErr, ok := err.(Error)
+			if ok && kafkaErr.Code() == ErrInvalidArg {
+				t.Logf("Got expected ErrInvalidArg for negative offset: %v", kafkaErr)
+			} else {
+				t.Logf("StoreMessage returned: %v", err)
+			}
+		}
+	})
+}
+
+// TestConsumerErrorEventHandling tests error event handling in consumer poll.
+func TestConsumerErrorEventHandling(t *testing.T) {
+	c, err := NewConsumer(&ConfigMap{
+		"group.id":          "test-error-event-handling",
+		"socket.timeout.ms": 10,
+		"session.timeout.ms": 10,
+	})
+	if err != nil {
+		t.Fatalf("Failed to create consumer: %s", err)
+	}
+	defer c.Close()
+
+	t.Run("PollReturnsNilOnTimeout", func(t *testing.T) {
+		ev := c.Poll(10)
+		if ev != nil {
+			switch e := ev.(type) {
+			case Error:
+				t.Logf("Poll returned error event: %v", e)
+			default:
+				t.Logf("Poll returned event: %v", ev)
+			}
+		} else {
+			t.Log("Poll returned nil (timeout)")
+		}
+	})
+
+	t.Run("ReadMessageTimeout", func(t *testing.T) {
+		msg, err := c.ReadMessage(10 * time.Millisecond)
+		if err != nil {
+			kafkaErr, ok := err.(Error)
+			if ok {
+				if kafkaErr.IsTimeout() {
+					t.Logf("ReadMessage timed out as expected: %v", kafkaErr)
+				} else {
+					t.Logf("ReadMessage returned error: %v (code: %v)", kafkaErr, kafkaErr.Code())
+				}
+			}
+		}
+		if msg != nil {
+			t.Logf("ReadMessage returned message: %v", msg)
+		}
+	})
+}
+
+// TestConsumerMultipleErrorScenarios tests handling of multiple error scenarios together.
+func TestConsumerMultipleErrorScenarios(t *testing.T) {
+	c, err := NewConsumer(&ConfigMap{
+		"group.id":                 "test-multiple-errors",
+		"socket.timeout.ms":        10,
+		"session.timeout.ms":       10,
+		"enable.auto.offset.store": false,
+	})
+	if err != nil {
+		t.Fatalf("Failed to create consumer: %s", err)
+	}
+	defer c.Close()
+
+	topic := "test-topic"
+
+	t.Run("SequentialErrorOperations", func(t *testing.T) {
+		_, err := c.Commit()
+		if err != nil {
+			t.Logf("Commit without assignment: %v", err)
+		}
+
+		_, err = c.StoreOffsets([]TopicPartition{
+			{Topic: &topic, Partition: 0, Offset: 100},
+		})
+		if err != nil {
+			t.Logf("StoreOffsets without assignment: %v", err)
+		}
+
+		err = c.Seek(TopicPartition{
+			Topic:     &topic,
+			Partition: 0,
+			Offset:    0,
+		}, 100)
+		if err != nil {
+			t.Logf("Seek without assignment: %v", err)
+		}
+	})
+
+	t.Run("ErrorAfterClose", func(t *testing.T) {
+		c2, err := NewConsumer(&ConfigMap{
+			"group.id":          "test-close-errors",
+			"socket.timeout.ms": 10,
+			"session.timeout.ms": 10,
+		})
+		if err != nil {
+			t.Fatalf("Failed to create consumer: %s", err)
+		}
+
+		err = c2.Close()
+		if err != nil {
+			t.Fatalf("Failed to close consumer: %s", err)
+		}
+
+		err = c2.Subscribe("test-topic", nil)
+		if err == nil {
+			t.Error("Expected error when subscribing on closed consumer")
+		} else {
+			kafkaErr, ok := err.(Error)
+			if ok && kafkaErr.Code() == ErrState {
+				t.Logf("Got expected ErrState on closed consumer: %v", kafkaErr)
+			} else {
+				t.Logf("Subscribe on closed consumer returned: %v", err)
+			}
+		}
+
+		_, err = c2.Commit()
+		if err == nil {
+			t.Error("Expected error when committing on closed consumer")
+		} else {
+			t.Logf("Commit on closed consumer returned: %v", err)
+		}
+	})
+}
