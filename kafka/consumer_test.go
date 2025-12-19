@@ -220,6 +220,29 @@ func testConsumerAPIs(t *testing.T, c *Consumer, errCheck error) {
 		t.Errorf("Position() should not have returned nil\n")
 	}
 
+	// GetPartitionLag
+	lags, err := c.GetPartitionLag([]TopicPartition{
+		{Topic: &topic, Partition: 10},
+		{Topic: &topic, Partition: 5},
+	})
+	t.Logf("GetPartitionLag() returned lags %s and error %v\n", lags, err)
+	if err != errCheck {
+		t.Errorf("GetPartitionLag() should have thrown %v but threw %v", errCheck, err)
+	}
+	if !c.IsClosed() && lags == nil {
+		t.Errorf("GetPartitionLag() should not have returned nil\n")
+	}
+
+	// GetPartitionLag with empty partitions
+	emptyLags, err := c.GetPartitionLag([]TopicPartition{})
+	t.Logf("GetPartitionLag(empty) returned lags %s and error %v\n", emptyLags, err)
+	if err != errCheck {
+		t.Errorf("GetPartitionLag(empty) should have thrown %v but threw %v", errCheck, err)
+	}
+	if !c.IsClosed() && len(emptyLags) != 0 {
+		t.Errorf("GetPartitionLag(empty) should return empty slice, got %v\n", emptyLags)
+	}
+
 	// Committed
 	offsets, err = c.Committed([]TopicPartition{{Topic: &topic, Partition: 5}}, 10)
 	t.Logf("Committed() returned Offsets %s and error %s\n", offsets, err)

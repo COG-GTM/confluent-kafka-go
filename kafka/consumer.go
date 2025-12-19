@@ -831,6 +831,98 @@ func (c *Consumer) Position(partitions []TopicPartition) (offsets []TopicPartiti
 	return newTopicPartitionsFromCparts(cparts), nil
 }
 
+// GetPartitionLag returns the partition lag for the given partitions.
+//
+// Lag is calculated as the difference between the high watermark offset
+// and the current consume position (high watermark - position).
+// This represents the number of messages the consumer is behind.
+//
+// The lag value is stored in the Offset field of each returned TopicPartition.
+// If the lag cannot be determined for a partition (e.g., position or watermark
+// not available), the Offset will be set to OffsetInvalid and an error will
+// be set in the Error field.
+//
+// This method uses cached watermark offsets from GetWatermarkOffsets(), which
+// are updated on every fetch response. For the most up-to-date watermarks,
+// consider using QueryWatermarkOffsets() directly, though this requires
+// a broker round-trip.
+//
+// Example usage:
+//
+//	// Get lag for all assigned partitions
+//	assignment, err := consumer.Assignment()
+//	if err != nil {
+//	    // handle error
+//	}
+//	lags, err := consumer.GetPartitionLag(assignment)
+//	if err != nil {
+//	    // handle error
+//	}
+//	for _, tp := range lags {
+//	    if tp.Error != nil {
+//	        fmt.Printf("Error getting lag for %s[%d]: %v\n",
+//	            *tp.Topic, tp.Partition, tp.Error)
+//	    } else {
+//	        fmt.Printf("Lag for %s[%d]: %d\n",
+//	            *tp.Topic, tp.Partition, tp.Offset)
+//	    }
+//	}
+func (c *Consumer) GetPartitionLag(partitions []TopicPartition) ([]TopicPartition, error) {
+	err := c.verifyClient()
+	if err != nil {
+		return nil, err
+	}
+
+	if len(partitions) == 0 {
+		return []TopicPartition{}, nil
+	}
+
+	// Get current positions for all partitions
+	positions, err := c.Position(partitions)
+	if err != nil {
+		return nil, err
+	}
+
+	// Build result with lag calculations
+	result := make([]TopicPartition, len(partitions))
+	for i, pos := range positions {
+		result[i] = TopicPartition{
+			Topic:     pos.Topic,
+			Partition: pos.Partition,
+			Offset:    OffsetInvalid,
+		}
+
+		// Check if position is valid
+		if pos.Offset < 0 {
+			result[i].Error = NewError(ErrState, "Position not available", false)
+			continue
+		}
+
+		// Get cached watermark offsets
+		_, high, err := c.GetWatermarkOffsets(*pos.Topic, pos.Partition)
+		if err != nil {
+			result[i].Error = err
+			continue
+		}
+
+		// Check if high watermark is valid
+		if high < 0 {
+			result[i].Error = NewError(ErrState, "High watermark not available", false)
+			continue
+		}
+
+		// Calculate lag: high watermark - current position
+		lag := high - int64(pos.Offset)
+		if lag < 0 {
+			// This can happen in rare cases due to timing, treat as 0 lag
+			lag = 0
+		}
+		result[i].Offset = Offset(lag)
+	}
+
+	return result, nil
+}
+
 // Pause consumption for the provided list of partitions
 //
 // Note that messages already enqueued on the consumer's Event channel
