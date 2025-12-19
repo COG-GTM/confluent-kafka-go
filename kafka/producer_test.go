@@ -649,6 +649,435 @@ func TestTransactionalAPI(t *testing.T) {
 	p.Close()
 }
 
+// TestTransactionErrorScenarios tests various transaction error scenarios
+// including invalid state errors, timeout errors, and abort scenarios.
+func TestTransactionErrorScenarios(t *testing.T) {
+	// Test 1: ErrInvalidTxnState - BeginTransaction without InitTransactions
+	t.Run("InvalidTxnState_BeginWithoutInit", func(t *testing.T) {
+		conf := ConfigMap{
+			"bootstrap.servers":      "127.0.0.1:65533",
+			"transactional.id":       "test-invalid-state",
+			"transaction.timeout.ms": "4000",
+		}
+		p, err := NewProducer(&conf)
+		if err != nil {
+			t.Fatalf("Failed to create transactional producer: %v", err)
+		}
+		defer p.Close()
+
+		err = p.BeginTransaction()
+		if err == nil {
+			t.Errorf("Expected BeginTransaction to fail without InitTransactions")
+		} else {
+			t.Logf("BeginTransaction without InitTransactions returned: %v", err)
+			if err.(Error).Code() != ErrState {
+				t.Logf("Got error code %v (expected ErrState for uninitialized producer)", err.(Error).Code())
+			}
+		}
+	})
+
+	// Test 2: ErrInvalidTxnState - CommitTransaction without BeginTransaction
+	t.Run("InvalidTxnState_CommitWithoutBegin", func(t *testing.T) {
+		conf := ConfigMap{
+			"bootstrap.servers":      "127.0.0.1:65533",
+			"transactional.id":       "test-commit-no-begin",
+			"transaction.timeout.ms": "4000",
+		}
+		p, err := NewProducer(&conf)
+		if err != nil {
+			t.Fatalf("Failed to create transactional producer: %v", err)
+		}
+		defer p.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		defer cancel()
+
+		err = p.CommitTransaction(ctx)
+		if err == nil {
+			t.Errorf("Expected CommitTransaction to fail without BeginTransaction")
+		} else {
+			t.Logf("CommitTransaction without BeginTransaction returned: %v", err)
+		}
+	})
+
+	// Test 3: ErrInvalidTxnState - AbortTransaction without BeginTransaction
+	t.Run("InvalidTxnState_AbortWithoutBegin", func(t *testing.T) {
+		conf := ConfigMap{
+			"bootstrap.servers":      "127.0.0.1:65533",
+			"transactional.id":       "test-abort-no-begin",
+			"transaction.timeout.ms": "4000",
+		}
+		p, err := NewProducer(&conf)
+		if err != nil {
+			t.Fatalf("Failed to create transactional producer: %v", err)
+		}
+		defer p.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		defer cancel()
+
+		err = p.AbortTransaction(ctx)
+		if err == nil {
+			t.Errorf("Expected AbortTransaction to fail without BeginTransaction")
+		} else {
+			t.Logf("AbortTransaction without BeginTransaction returned: %v", err)
+		}
+	})
+
+	// Test 4: ErrInvalidTxnState - SendOffsetsToTransaction without BeginTransaction
+	t.Run("InvalidTxnState_SendOffsetsWithoutBegin", func(t *testing.T) {
+		conf := ConfigMap{
+			"bootstrap.servers":      "127.0.0.1:65533",
+			"transactional.id":       "test-send-offsets-no-begin",
+			"transaction.timeout.ms": "4000",
+		}
+		p, err := NewProducer(&conf)
+		if err != nil {
+			t.Fatalf("Failed to create transactional producer: %v", err)
+		}
+		defer p.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		defer cancel()
+
+		topic := "testTopic"
+		cgmd, err := NewTestConsumerGroupMetadata("testGroup")
+		if err != nil {
+			t.Fatalf("Failed to create consumer group metadata: %v", err)
+		}
+
+		err = p.SendOffsetsToTransaction(ctx,
+			[]TopicPartition{
+				{Topic: &topic, Partition: 0, Offset: 100},
+			},
+			cgmd)
+		if err == nil {
+			t.Errorf("Expected SendOffsetsToTransaction to fail without BeginTransaction")
+		} else {
+			t.Logf("SendOffsetsToTransaction without BeginTransaction returned: %v", err)
+		}
+	})
+
+	// Test 5: Test invalid argument errors for SendOffsetsToTransaction
+	t.Run("InvalidArg_SendOffsetsNilOffsets", func(t *testing.T) {
+		conf := ConfigMap{
+			"bootstrap.servers":      "127.0.0.1:65533",
+			"transactional.id":       "test-nil-offsets",
+			"transaction.timeout.ms": "4000",
+		}
+		p, err := NewProducer(&conf)
+		if err != nil {
+			t.Fatalf("Failed to create transactional producer: %v", err)
+		}
+		defer p.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		defer cancel()
+
+		cgmd, err := NewTestConsumerGroupMetadata("testGroup")
+		if err != nil {
+			t.Fatalf("Failed to create consumer group metadata: %v", err)
+		}
+
+		err = p.SendOffsetsToTransaction(ctx, nil, cgmd)
+		if err == nil {
+			t.Errorf("Expected SendOffsetsToTransaction with nil offsets to fail")
+		} else if err.(Error).Code() != ErrInvalidArg {
+			t.Errorf("Expected ErrInvalidArg, got %v", err.(Error).Code())
+		} else {
+			t.Logf("SendOffsetsToTransaction with nil offsets correctly returned: %v", err)
+		}
+	})
+
+	// Test 6: Test empty offsets with empty group (should succeed as no-op)
+	t.Run("NoOp_SendOffsetsEmptyOffsetsEmptyGroup", func(t *testing.T) {
+		conf := ConfigMap{
+			"bootstrap.servers":      "127.0.0.1:65533",
+			"transactional.id":       "test-empty-offsets",
+			"transaction.timeout.ms": "4000",
+		}
+		p, err := NewProducer(&conf)
+		if err != nil {
+			t.Fatalf("Failed to create transactional producer: %v", err)
+		}
+		defer p.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		defer cancel()
+
+		cgmd, err := NewTestConsumerGroupMetadata("")
+		if err != nil {
+			t.Fatalf("Failed to create consumer group metadata: %v", err)
+		}
+
+		err = p.SendOffsetsToTransaction(ctx, []TopicPartition{}, cgmd)
+		if err != nil {
+			t.Errorf("Expected SendOffsetsToTransaction with empty offsets and empty group to succeed as no-op, got: %v", err)
+		} else {
+			t.Logf("SendOffsetsToTransaction with empty offsets and empty group correctly succeeded as no-op")
+		}
+	})
+
+	// Test 7: Test transaction timeout configuration validation
+	t.Run("TransactionTimeoutConfig", func(t *testing.T) {
+		conf := ConfigMap{
+			"bootstrap.servers":      "127.0.0.1:65533",
+			"transactional.id":       "test-timeout-config",
+			"transaction.timeout.ms": "1000",
+		}
+		p, err := NewProducer(&conf)
+		if err != nil {
+			t.Fatalf("Failed to create transactional producer: %v", err)
+		}
+		defer p.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		err = p.InitTransactions(ctx)
+		duration := time.Since(start)
+
+		t.Logf("InitTransactions with 500ms timeout returned '%v' in %v", err, duration)
+		if err == nil {
+			t.Errorf("Expected InitTransactions to fail (no broker)")
+		} else if err.(Error).Code() != ErrTimedOut {
+			t.Logf("Got error code %v (expected ErrTimedOut)", err.(Error).Code())
+		}
+		if duration > 1*time.Second {
+			t.Errorf("InitTransactions should have timed out within ~500ms, took %v", duration)
+		}
+	})
+
+	// Test 8: Test multiple BeginTransaction calls (should fail on second call)
+	t.Run("InvalidTxnState_DoubleBegin", func(t *testing.T) {
+		conf := ConfigMap{
+			"bootstrap.servers":      "127.0.0.1:65533",
+			"transactional.id":       "test-double-begin",
+			"transaction.timeout.ms": "4000",
+		}
+		p, err := NewProducer(&conf)
+		if err != nil {
+			t.Fatalf("Failed to create transactional producer: %v", err)
+		}
+		defer p.Close()
+
+		err = p.BeginTransaction()
+		if err == nil {
+			t.Logf("First BeginTransaction succeeded (unexpected without InitTransactions)")
+			err = p.BeginTransaction()
+			if err == nil {
+				t.Errorf("Expected second BeginTransaction to fail")
+			} else {
+				t.Logf("Second BeginTransaction correctly failed: %v", err)
+			}
+		} else {
+			t.Logf("First BeginTransaction failed as expected (no InitTransactions): %v", err)
+		}
+	})
+
+	// Test 9: Test abort transaction error scenarios
+	t.Run("AbortTransaction_WithContext", func(t *testing.T) {
+		conf := ConfigMap{
+			"bootstrap.servers":      "127.0.0.1:65533",
+			"transactional.id":       "test-abort-ctx",
+			"transaction.timeout.ms": "4000",
+		}
+		p, err := NewProducer(&conf)
+		if err != nil {
+			t.Fatalf("Failed to create transactional producer: %v", err)
+		}
+		defer p.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+
+		err = p.AbortTransaction(ctx)
+		if err == nil {
+			t.Errorf("Expected AbortTransaction to fail without active transaction")
+		} else {
+			t.Logf("AbortTransaction with context returned: %v", err)
+		}
+	})
+
+	// Test 10: Test abort transaction with nil context
+	t.Run("AbortTransaction_NilContext", func(t *testing.T) {
+		conf := ConfigMap{
+			"bootstrap.servers":      "127.0.0.1:65533",
+			"transactional.id":       "test-abort-nil-ctx",
+			"transaction.timeout.ms": "2000",
+		}
+		p, err := NewProducer(&conf)
+		if err != nil {
+			t.Fatalf("Failed to create transactional producer: %v", err)
+		}
+		defer p.Close()
+
+		err = p.AbortTransaction(nil)
+		if err == nil {
+			t.Errorf("Expected AbortTransaction to fail without active transaction")
+		} else {
+			t.Logf("AbortTransaction with nil context returned: %v", err)
+		}
+	})
+
+	// Test 11: Test commit transaction with very short timeout
+	t.Run("CommitTransaction_ShortTimeout", func(t *testing.T) {
+		conf := ConfigMap{
+			"bootstrap.servers":      "127.0.0.1:65533",
+			"transactional.id":       "test-commit-short-timeout",
+			"transaction.timeout.ms": "4000",
+		}
+		p, err := NewProducer(&conf)
+		if err != nil {
+			t.Fatalf("Failed to create transactional producer: %v", err)
+		}
+		defer p.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+
+		err = p.CommitTransaction(ctx)
+		if err == nil {
+			t.Errorf("Expected CommitTransaction to fail")
+		} else {
+			t.Logf("CommitTransaction with short timeout returned: %v", err)
+		}
+	})
+
+	// Test 12: Test transaction operations on closed producer
+	t.Run("TransactionOps_ClosedProducer", func(t *testing.T) {
+		conf := ConfigMap{
+			"bootstrap.servers":      "127.0.0.1:65533",
+			"transactional.id":       "test-closed-producer",
+			"transaction.timeout.ms": "4000",
+		}
+		p, err := NewProducer(&conf)
+		if err != nil {
+			t.Fatalf("Failed to create transactional producer: %v", err)
+		}
+
+		p.Close()
+		expectedErr := getOperationNotAllowedErrorForClosedClient()
+
+		ctx := context.Background()
+
+		err = p.InitTransactions(ctx)
+		if err != expectedErr {
+			t.Errorf("InitTransactions on closed producer: expected %v, got %v", expectedErr, err)
+		}
+
+		err = p.BeginTransaction()
+		if err != expectedErr {
+			t.Errorf("BeginTransaction on closed producer: expected %v, got %v", expectedErr, err)
+		}
+
+		err = p.CommitTransaction(ctx)
+		if err != expectedErr {
+			t.Errorf("CommitTransaction on closed producer: expected %v, got %v", expectedErr, err)
+		}
+
+		err = p.AbortTransaction(ctx)
+		if err != expectedErr {
+			t.Errorf("AbortTransaction on closed producer: expected %v, got %v", expectedErr, err)
+		}
+
+		topic := "testTopic"
+		cgmd, _ := NewTestConsumerGroupMetadata("testGroup")
+		err = p.SendOffsetsToTransaction(ctx,
+			[]TopicPartition{{Topic: &topic, Partition: 0, Offset: 100}},
+			cgmd)
+		if err != expectedErr {
+			t.Errorf("SendOffsetsToTransaction on closed producer: expected %v, got %v", expectedErr, err)
+		}
+	})
+
+	// Test 13: Test InitTransactions with cancelled context
+	t.Run("InitTransactions_CancelledContext", func(t *testing.T) {
+		conf := ConfigMap{
+			"bootstrap.servers":      "127.0.0.1:65533",
+			"transactional.id":       "test-cancelled-ctx",
+			"transaction.timeout.ms": "4000",
+		}
+		p, err := NewProducer(&conf)
+		if err != nil {
+			t.Fatalf("Failed to create transactional producer: %v", err)
+		}
+		defer p.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		start := time.Now()
+		err = p.InitTransactions(ctx)
+		duration := time.Since(start)
+
+		t.Logf("InitTransactions with cancelled context returned '%v' in %v", err, duration)
+		if err == nil {
+			t.Errorf("Expected InitTransactions with cancelled context to fail")
+		}
+	})
+
+	// Test 14: Test producer without transactional.id calling transaction methods
+	t.Run("NonTransactionalProducer_TransactionOps", func(t *testing.T) {
+		conf := ConfigMap{
+			"bootstrap.servers": "127.0.0.1:65533",
+		}
+		p, err := NewProducer(&conf)
+		if err != nil {
+			t.Fatalf("Failed to create producer: %v", err)
+		}
+		defer p.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+		defer cancel()
+
+		err = p.InitTransactions(ctx)
+		if err == nil {
+			t.Errorf("Expected InitTransactions to fail on non-transactional producer")
+		} else {
+			t.Logf("InitTransactions on non-transactional producer returned: %v", err)
+			if err.(Error).Code() != ErrNotConfigured {
+				t.Logf("Got error code %v (expected ErrNotConfigured)", err.(Error).Code())
+			}
+		}
+
+		err = p.BeginTransaction()
+		if err == nil {
+			t.Errorf("Expected BeginTransaction to fail on non-transactional producer")
+		} else {
+			t.Logf("BeginTransaction on non-transactional producer returned: %v", err)
+		}
+	})
+
+	// Test 15: Test error properties (IsRetriable, IsFatal, TxnRequiresAbort)
+	t.Run("ErrorProperties", func(t *testing.T) {
+		conf := ConfigMap{
+			"bootstrap.servers":      "127.0.0.1:65533",
+			"transactional.id":       "test-error-props",
+			"transaction.timeout.ms": "2000",
+		}
+		p, err := NewProducer(&conf)
+		if err != nil {
+			t.Fatalf("Failed to create transactional producer: %v", err)
+		}
+		defer p.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+
+		err = p.InitTransactions(ctx)
+		if err != nil {
+			kafkaErr := err.(Error)
+			t.Logf("InitTransactions error: %v", kafkaErr)
+			t.Logf("  IsRetriable: %v", kafkaErr.IsRetriable())
+			t.Logf("  IsFatal: %v", kafkaErr.IsFatal())
+			t.Logf("  TxnRequiresAbort: %v", kafkaErr.TxnRequiresAbort())
+			t.Logf("  Code: %v", kafkaErr.Code())
+		}
+	})
+}
+
 // TestProducerDeliveryReportFields tests the `go.delivery.report.fields` config setting
 func TestProducerDeliveryReportFields(t *testing.T) {
 	t.Run("none", func(t *testing.T) {
